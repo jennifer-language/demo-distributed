@@ -9,6 +9,7 @@
 #     jennifer test src/kinds/wordcount_test.j
 
 use testing;
+use lists;
 
 # --- helpers --------------------------------------------------------------------
 
@@ -210,4 +211,21 @@ func testWideBudgetStillEndsSlicesAtLineEnds() {
         testing.assertTrue(encoding.lenBytes($part) <= MAX_SLICE);
     }
     testing.assertEqual(strings.join($parts, ""), $text);
+}
+
+func testPendingCountsFoldEveryFewMerges() {
+    def p as string init textFile(sample());
+    defer fs.remove($p);
+    def b as kind.Begun init begin(specFor($p));
+    def acc as json.Value init $b.acc;
+    def i as int init 0;
+    for (def part in slices($p, 300)) {
+        def payload as json.Value init json.set(json.map(), "/text", $part);
+        $acc = merge($acc, $i, work($payload).result).acc;
+        $i = $i + 1;
+        testing.assertTrue(json.length($acc, "/pending") < FOLD_AT);
+    }
+    testing.assertTrue($i > FOLD_AT);
+    def reference as kind.LocalRun init kind.runLocal(define(), specFor($p), 0, 0);
+    testing.assertEqual(json.encode(finish($acc)), json.encode($reference.result));
 }

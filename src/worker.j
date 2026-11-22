@@ -115,7 +115,15 @@ export func run(
                 return 0;
             }
         }
-        def code as int init session($addr, $c.token, $name, $refs, $slots, $kindsByName, $lg);
+        def code as int init session(
+            $addr,
+            $c.token,
+            $name,
+            $refs,
+            $slots,
+            $kindsByName,
+            $lg,
+            $c.verbose);
         if ($code != AGAIN) {
             return $code;
         }
@@ -135,7 +143,8 @@ func session(
     refs as list of string,
     slots as int,
     kindsByName as map of string to kind.Kind,
-    lg as log.Logger) {
+    lg as log.Logger,
+    verbose as int) {
     def conn as net.Conn;
     def welcome as proto.Msg init proto.Msg.Refused{reason: "no answer"};
     try {
@@ -183,7 +192,15 @@ func session(
                 });
             def workers as list of task of int;
             for (def i in 0..$slots) {
-                $workers[] = slotTask($addr, $secret, $w.nodeId, $i, $w.queues, $kindsByName, $lg);
+                $workers[] = slotTask(
+                    $addr,
+                    $secret,
+                    $w.nodeId,
+                    $i,
+                    $w.queues,
+                    $kindsByName,
+                    $lg,
+                    $verbose);
             }
             defer stopAll($workers);
             return beat($conn, $w.heartbeatMs, $lg);
@@ -326,9 +343,10 @@ func slotTask(
     slot as int,
     queues as list of string,
     kindsByName as map of string to kind.Kind,
-    lg as log.Logger) {
+    lg as log.Logger,
+    verbose as int) {
     return spawn {
-        return slotLoop($addr, $secret, $nodeId, $slot, $queues, $kindsByName, $lg);
+        return slotLoop($addr, $secret, $nodeId, $slot, $queues, $kindsByName, $lg, $verbose);
     };
 }
 
@@ -341,9 +359,18 @@ func slotLoop(
     slot as int,
     queues as list of string,
     kindsByName as map of string to kind.Kind,
-    lg as log.Logger) {
+    lg as log.Logger,
+    verbose as int) {
     while (true) {
-        def code as int init slotSession($addr, $secret, $nodeId, $slot, $queues, $kindsByName);
+        def code as int init slotSession(
+            $addr,
+            $secret,
+            $nodeId,
+            $slot,
+            $queues,
+            $kindsByName,
+            $lg,
+            $verbose);
         if ($code != AGAIN) {
             return $code;
         }
@@ -357,7 +384,9 @@ func slotSession(
     nodeId as string,
     slot as int,
     queues as list of string,
-    kindsByName as map of string to kind.Kind) {
+    kindsByName as map of string to kind.Kind,
+    lg as log.Logger,
+    verbose as int) {
     def conn as net.Conn;
     try {
         $conn = net.connect($addr);
@@ -382,7 +411,7 @@ func slotSession(
         if (proto.name($welcome) != "Welcome") {
             return 0;
         }
-        return serveSlot($conn, $queues, $kindsByName);
+        return serveSlot($conn, $queues, $kindsByName, $slot, $lg, $verbose);
     } catch (e) {
         if ($e.kind == "cancelled") {
             throw $e;
@@ -394,15 +423,18 @@ func slotSession(
 func serveSlot(
     conn as net.Conn,
     queues as list of string,
-    kindsByName as map of string to kind.Kind) {
+    kindsByName as map of string to kind.Kind,
+    slot as int,
+    lg as log.Logger,
+    verbose as int) {
     while (true) {
         def m as proto.Msg init wire.ask($conn, proto.Msg.Lease{queues: $queues}, proto.MAX_FRAME);
         match ($m) {
             when Task(t) {
-                wire.ask(
-                    $conn,
-                    execute($kindsByName, $t.taskId, $t.kind, $t.payload),
-                    proto.MAX_FRAME);
+                logReceived($lg, $verbose, $slot, $t.taskId, $t.jobId, $t.kind, $t.payload);
+                def outcome as proto.Msg init execute($kindsByName, $t.taskId, $t.kind, $t.payload);
+                logFinished($lg, $verbose, $slot, $outcome);
+                wire.ask($conn, $outcome, proto.MAX_FRAME);
             }
             when Idle(i) { sleepMs($i.retryMs); }
             when Refused(r) { return 0; }
@@ -453,6 +485,79 @@ export func execute(
         units: $out.units,
         computeMs: nowMs() - $started
     };
+}
+
+# --- verbose output -------------------------------------------------------------
+
+/**
+ * The longest payload or result shown at `-vvv`, in characters.
+ */
+export def const SHOW_CHARS as int init 200;
+
+# -v: each task as it arrives; -vvv: with its payload.
+func logReceived(
+    lg as log.Logger,
+    verbose as int,
+    slot as int,
+    taskId as string,
+    jobId as string,
+    kindName as string,
+    payload as json.Value) {
+    if ($verbose < 1) {
+        return;
+    }
+    def fields as map of string to string init {
+        "task": $taskId,
+        "job": $jobId,
+        "kind": $kindName,
+        "slot": "{$slot}"
+    };
+    if ($verbose >= 3) {
+        $fields["payload"] = shorten(json.encode($payload));
+    }
+    log.info($lg, "task received", $fields);
+}
+
+# -vv: each task as it ends, with its time and units; -vvv: with its result. A failed
+# task is always logged.
+func logFinished(lg as log.Logger, verbose as int, slot as int, outcome as proto.Msg) {
+    match ($outcome) {
+        when Result(r) {
+            if ($verbose < 2) {
+                return;
+            }
+            def fields as map of string to string init {
+                "task": $r.taskId,
+                "slot": "{$slot}",
+                "ms": "{$r.computeMs}",
+                "units": "{$r.units}"
+            };
+            if ($verbose >= 3) {
+                $fields["result"] = shorten(json.encode($r.result));
+            }
+            log.info($lg, "task done", $fields);
+        }
+        when Failed(f) {
+            log.warn(
+                $lg,
+                "task failed",
+                {"task": $f.taskId, "slot": "{$slot}", "error": $f.errorKind + ": " + $f.message});
+        }
+        else {
+        }
+    }
+}
+
+/**
+ * Text cut to `SHOW_CHARS` characters, marked when cut.
+ * @param text {string} the text
+ * @return {string} the text, or its start and "..."
+ */
+export func shorten(text as string) {
+    if (len($text) <= SHOW_CHARS) {
+        return $text;
+    }
+    return $text[..SHOW_CHARS] + "...";
 }
 
 # --- helpers --------------------------------------------------------------------

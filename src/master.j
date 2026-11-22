@@ -118,6 +118,7 @@ export def enum Event {
     SlotLost{nodeId as string, slot as int},
     NodeLost{nodeId as string},
     Cancel{jobId as string, reply as channel of proto.Msg},
+    Clear{reply as channel of proto.Msg},
     Prioritize{jobId as string, priority as int, reply as channel of proto.Msg},
     Tick,
     Stop
@@ -383,10 +384,15 @@ export func run( # lint-disable: L201
                 if ($problem != "") {
                     answer($x.reply, proto.Msg.Problem{errorKind: "state", message: $problem});
                 } else {
-                    $s = state.setPriority($s, $x.jobId, $x.priority);
+                    $s = state.setPriority($s, $x.jobId, $x.priority, $t);
                     answer($x.reply, proto.Msg.Ack{accepted: true});
                     log.info($lg, "job priority", {"job": $x.jobId, "priority": "{$x.priority}"});
                 }
+            }
+            when Clear(x) {
+                $s = state.clear($s);
+                answer($x.reply, proto.Msg.Ack{accepted: true});
+                log.info($lg, "ended jobs and gone nodes cleared", {});
             }
             when Tick {
             }
@@ -561,6 +567,7 @@ func perform(d as Display, a as tui.Action, inbox as channel of Event) {
     def reply as channel of proto.Msg init channel.make(1);
     match ($a.verb) {
         when "cancel" { channel.send($inbox, Event.Cancel{jobId: $a.target, reply: $reply}); }
+        when "clear" { channel.send($inbox, Event.Clear{reply: $reply}); }
         when "priority" {
             channel.send(
                 $inbox,
@@ -577,7 +584,10 @@ func perform(d as Display, a as tui.Action, inbox as channel of Event) {
         }
     }
     $d.replies[] = $reply;
-    $d.ui.message = $a.target + ": " + $a.verb + "...";
+    $d.ui.message = $a.verb + "...";
+    if ($a.target != "") {
+        $d.ui.message = $a.target + ": " + $d.ui.message;
+    }
     return $d;
 }
 
@@ -758,7 +768,7 @@ func onLease(
         answer($reply, proto.Msg.Refused{reason: "node gone"});
         return $s;
     }
-    def id as string init state.pick($s, $nodeId);
+    def id as string init state.pick($s, $nodeId, $t);
     if ($id == "") {
         answer($reply, proto.Msg.Idle{retryMs: $limits.idleRetryMs});
         return $s;

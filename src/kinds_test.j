@@ -10,7 +10,7 @@ use testing;
 use maps;
 
 func testRegistryHoldsTheDemoKinds() {
-    testing.assertEqual(maps.keys(registry()), ["wordcount", "pi"]);
+    testing.assertEqual(maps.keys(registry()), ["wordcount", "pi", "sleep"]);
 }
 
 func testEveryKindIsValid() {

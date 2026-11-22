@@ -11,13 +11,15 @@ the master combines them into each job's result.
 ## Job kinds
 
 A *kind* is the code for one type of job: how to split it into tasks, how to run a
-task, how to combine the results. Two come with the demo:
+task, how to combine the results. Three come with the demo:
 
 - **`wordcount`** - word frequencies of a text file, map-reduce style: the master
   cuts the text into slices of whole lines, each task counts one slice.
 - **`pi`** - hexadecimal digits of pi from any position, by the
   Bailey-Borwein-Plouffe formula: every block of digits is an independent task.
   Endless unless told how many digits.
+- **`sleep`** - tasks that just wait a set time (`-o seconds=5` or `-o ms=250`,
+  `-o tasks=20`, 0 for endless): a steady workload for trying out the cluster.
 
 A new kind is one file in `src/kinds/` registered in `src/kinds.j`; `src/kind.j`
 describes the six functions it provides.
@@ -46,12 +48,19 @@ master serves on TCP port 7400. A worker runs one task per slot (`--slots`, one 
 CPU by default). Stop a worker with Ctrl-C: it finishes the tasks it holds, then
 leaves; a second Ctrl-C leaves at once. The master keeps its state in `var/` (or
 `--data`) and picks up where it stopped after a restart; each job's output and
-result are in `var/jobs/<id>/`.
+result are in `var/jobs/<id>/`. A worker run with `-v` logs each task it receives,
+`-vv` also each one it finishes, `-vvv` also their contents.
+
+Jobs of a higher priority go first; a job gains one priority level per minute it
+waits. Jobs of the same level share the workers' slots, taking turns, so a long or
+endless job never holds up a later one of the same priority. Each task is sized from
+measurement to take about two seconds (`--task-ms` on the master).
 
 In a terminal the master shows a live screen: totals, each kind's throughput and
 overhead, the jobs with their progress, and the nodes. `tab` switches between the
 job and node lists, up/down selects; on a node `p` pauses or resumes, `d` drains,
-`l` makes it leave; on a job `x` cancels, `+`/`-` change its priority; `q` quits.
+`l` makes it leave; on a job `x` cancels, `+`/`-` change its priority; `c` clears
+ended jobs and gone nodes from the lists (their files stay); `q` quits.
 Its log then goes to `var/master.log`. With `--headless`, or when not on a terminal,
 it logs lines to stderr instead.
 

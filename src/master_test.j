@@ -59,7 +59,8 @@ func workerConfig(address as string, slots as int, token as string) {
         queues: [],
         name: "test",
         discoveryPort: 1,
-        token: $token
+        token: $token,
+        verbose: 0
     };
 }
 
@@ -323,6 +324,10 @@ func testCancelAndPriorityThroughTheActor() {
     testing.assertEqual(queryAt($m.address, $id).status, "Cancelled");
     testing.assertEqual(proto.name(askMaster($m, "cancel", $id, 0)), "Problem");
     testing.assertEqual(proto.name(askMaster($m, "cancel", "j9", 0)), "Problem");
+    def reply as channel of proto.Msg init channel.make(1);
+    channel.send($m.inbox, Event.Clear{reply: $reply});
+    testing.assertEqual(channel.recvTimeout($reply, WAIT_MS), proto.Msg.Ack{accepted: true});
+    testing.assertThrowsArgs("queryAt", [$m.address, $id], "client");
     testing.assertEqual(finish($m, $mt), 0);
 }
 

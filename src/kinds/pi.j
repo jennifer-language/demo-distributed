@@ -26,9 +26,14 @@
  *     start   first position after the point, from 0 (default 0)
  *     digits  how many digits; 0 is endless, until MAX_POSITION (default 0)
  *
- * Tasks are planned `units` digits wide (the master measures how many make a task of
- * the target duration), rounded up to whole evaluations; `DEFAULT_TASK_DIGITS` before
- * there is a measurement. Results arrive in any order; the accumulator holds blocks
+ * **Task size.** An evaluation at position `p` costs about `p + 1` series terms, so a
+ * digit far out costs far more than one near the start. The work unit is therefore
+ * that cost (`cost`), not the digit: the master measures units per millisecond and
+ * asks for tasks of the target duration in units, which `plan` turns into whole
+ * evaluations (`DEFAULT_TASK_DIGITS` before a measurement). Counted in digits, a few
+ * cheap early tasks would make the master plan tasks that run for hours further out.
+ *
+ * Results arrive in any order; the accumulator holds blocks
  * that are ahead of the next expected position and emits the digits in order as soon
  * as they are contiguous, so the job's output file is the expansion itself.
  * @module pi
@@ -152,15 +157,9 @@ func begin(spec as json.Value) {
 func plan(spec as json.Value, cursor as json.Value, units as int) {
     def next as int init json.asInt($cursor, "/next");
     def end as int init json.asInt($cursor, "/end");
-    def width as int init DEFAULT_TASK_DIGITS;
-    if ($units > 0) {
-        $width = math.min(MAX_TASK_DIGITS, $units);
-    }
-    # Whole evaluations only: a partial one costs as much as a full one.
-    $width = ($width + DIGITS_PER_EVAL - 1) // DIGITS_PER_EVAL * DIGITS_PER_EVAL;
     def payloads as list of json.Value;
     while (len($payloads) < BATCH and $next < $end) {
-        def count as int init math.min($width, $end - $next);
+        def count as int init math.min(taskDigits($next, $units), $end - $next);
         $payloads[] = json.map({"start": $next, "count": $count});
         $next = $next + $count;
     }
@@ -171,11 +170,48 @@ func plan(spec as json.Value, cursor as json.Value, units as int) {
     };
 }
 
+/**
+ * The work units of computing digits from `start` on, `count` of them: the sum of
+ * `position + 1` over the evaluations, about what each costs (one term of each
+ * series per position before it). What `work` reports and `plan` budgets in, so a
+ * task's duration tracks its budget at any position.
+ * @param start {int} the first position
+ * @param count {int} how many digits
+ * @return {int} the units
+ */
+export func cost(start as int, count as int) {
+    def units as int init 0;
+    def p as int init $start;
+    while ($p < $start + $count) {
+        $units = $units + $p + 1;
+        $p = $p + DIGITS_PER_EVAL;
+    }
+    return $units;
+}
+
+# How many digits from `start` fit `units` work units: whole evaluations, at least
+# one, at most MAX_TASK_DIGITS; DEFAULT_TASK_DIGITS without a budget.
+func taskDigits(start as int, units as int) {
+    if ($units <= 0) {
+        return DEFAULT_TASK_DIGITS;
+    }
+    def digits as int init DIGITS_PER_EVAL;
+    def spent as int init $start + 1;
+    while ($digits < MAX_TASK_DIGITS and $spent + $start + $digits + 1 <= $units) {
+        $spent = $spent + $start + $digits + 1;
+        $digits = $digits + DIGITS_PER_EVAL;
+    }
+    return $digits;
+}
+
 func work(payload as json.Value) {
     def start as int init json.asInt($payload, "/start");
     def count as int init json.asInt($payload, "/count");
     def hex as string init hexDigits($start, $count);
-    return kind.Output{result: json.map({"start": $start, "hex": $hex}), units: $count};
+    return kind.Output{
+        result: json.map({"start": $start, "hex": $hex}),
+        units: cost($start, $count)
+    };
 }
 
 # The accumulator: the position after the last digit emitted, the job's first

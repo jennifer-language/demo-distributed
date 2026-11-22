@@ -35,7 +35,6 @@ use fs;
 use json;
 use math;
 use maps;
-use lists;
 use regex;
 use binary;
 use strings;
@@ -63,6 +62,9 @@ export def const MAX_SLICE as int init 1_048_576;
  * The default length of the result's list of most frequent words.
  */
 export def const DEFAULT_TOP as int init 50;
+
+# Pending results gathered before they are folded into the totals.
+def const FOLD_AT as int init 8;
 
 # The most tasks one plan call hands out.
 def const BATCH as int init 4;
@@ -118,12 +120,19 @@ export func countWords(text as string) {
  * @return {list of WordCount} the top `n`
  */
 export func top(counts as map of string to int, n as int) {
-    def all as list of WordCount;
-    for (def w in $counts) {
-        $all[] = WordCount{word: $w, count: $counts[$w]};
+    # One pass, keeping only the best n: a full sort of every word (tens of
+    # thousands) to read off a few dozen costs far more.
+    def best as list of WordCount;
+    if ($n <= 0) {
+        return $best;
     }
-    def sorted as list of WordCount init lists.sortWith($all, byFrequency);
-    return $sorted[..math.min($n, len($sorted))];
+    for (def w in $counts) {
+        def wc as WordCount init WordCount{word: $w, count: $counts[$w]};
+        if (len($best) < $n or ahead($wc, $best[len($best) - 1])) {
+            $best = ranked($best, $wc, $n);
+        }
+    }
+    return $best;
 }
 
 # --- the kind's functions -------------------------------------------------------
@@ -152,6 +161,7 @@ func begin(spec as json.Value) {
         "words": 0
     });
     $acc = writeCounts($acc, {});
+    $acc = json.set($acc, "/pending", json.list());
     def cursor as json.Value init json.map({"offset": 0, "size": $size});
     $cursor = json.set($cursor, "/input", $input);
     return kind.Begun{acc: $acc, cursor: $cursor};
@@ -205,31 +215,48 @@ func work(payload as json.Value) {
     return kind.Output{result: $r, units: $bytesIn};
 }
 
+# A merge adds up the counters and puts the result's word counts aside in `pending`
+# (appending to a document is cheap); the pending counts are folded into the totals
+# once FOLD_AT have gathered, and by `finish`. Folding rebuilds the word map, so
+# doing it every FOLD_AT merges instead of every merge divides that cost by it.
 func merge(acc as json.Value, index as int, result as json.Value) {
-    def counts as map of string to int init readCounts($acc);
-    def vocab as list of string init json.asStrings($result, "/vocab");
-    def freq as list of int init json.asInts($result, "/freq");
-    for (def i in 0..len($vocab)) {
-        def w as string init $vocab[$i];
-        if (maps.has($counts, $w)) {
-            $counts[$w] = $counts[$w] + $freq[$i];
-        } else {
-            $counts[$w] = $freq[$i];
-        }
+    def next as json.Value init json.set(
+        $acc,
+        "/bytes",
+        json.asInt($acc, "/bytes") + json.asInt($result, "/bytes"));
+    $next = json.set($next, "/lines", json.asInt($acc, "/lines") + json.asInt($result, "/lines"));
+    $next = json.set($next, "/words", json.asInt($acc, "/words") + json.asInt($result, "/words"));
+    def part as json.Value init json.set(json.map(), "/vocab", json.get($result, "/vocab"));
+    $part = json.set($part, "/freq", json.get($result, "/freq"));
+    $next = json.append($next, "/pending", $part);
+    if (json.length($next, "/pending") >= FOLD_AT) {
+        $next = fold($next);
     }
-    def next as json.Value init json.map({
-        "size": json.asInt($acc, "/size"),
-        "top": json.asInt($acc, "/top"),
-        "bytes": json.asInt($acc, "/bytes") + json.asInt($result, "/bytes"),
-        "lines": json.asInt($acc, "/lines") + json.asInt($result, "/lines"),
-        "words": json.asInt($acc, "/words") + json.asInt($result, "/words")
-    });
-    $next = writeCounts($next, $counts);
     return kind.Merged{acc: $next, emit: ""};
 }
 
-func finish(acc as json.Value) {
+# The accumulator with its pending word counts added into the totals.
+func fold(acc as json.Value) {
     def counts as map of string to int init readCounts($acc);
+    for (def i in 0..json.length($acc, "/pending")) {
+        def vocab as list of string init json.asStrings($acc, "/pending/{$i}/vocab");
+        def freq as list of int init json.asInts($acc, "/pending/{$i}/freq");
+        for (def j in 0..len($vocab)) {
+            def w as string init $vocab[$j];
+            if (maps.has($counts, $w)) {
+                $counts[$w] = $counts[$w] + $freq[$j];
+            } else {
+                $counts[$w] = $freq[$j];
+            }
+        }
+    }
+    def out as json.Value init writeCounts($acc, $counts);
+    $out = json.set($out, "/pending", json.list());
+    return $out;
+}
+
+func finish(acc as json.Value) {
+    def counts as map of string to int init readCounts(fold($acc));
     def ranked as list of json.Value;
     for (def wc in top($counts, json.asInt($acc, "/top"))) {
         def e as json.Value init json.set(json.map(), "/word", $wc.word);
@@ -300,15 +327,27 @@ func writeCounts(doc as json.Value, counts as map of string to int) {
     return $out;
 }
 
-func byFrequency(a as WordCount, b as WordCount) {
+# Whether `a` ranks before `b`: more occurrences, then alphabetical.
+func ahead(a as WordCount, b as WordCount) {
     if ($a.count != $b.count) {
-        return $b.count - $a.count;
+        return $a.count > $b.count;
     }
-    if ($a.word < $b.word) {
-        return -1;
+    return $a.word < $b.word;
+}
+
+# `best` (ranked, at most n long) with `wc` put in its place, cut back to n.
+func ranked(best as list of WordCount, wc as WordCount, n as int) {
+    def out as list of WordCount;
+    def placed as bool init false;
+    for (def x in $best) {
+        if (not $placed and ahead($wc, $x)) {
+            $out[] = $wc;
+            $placed = true;
+        }
+        $out[] = $x;
     }
-    if ($a.word > $b.word) {
-        return 1;
+    if (not $placed) {
+        $out[] = $wc;
     }
-    return 0;
+    return $out[..math.min($n, len($out))];
 }

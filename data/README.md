@@ -3,10 +3,17 @@
 ## `web.txt.gz` - the World English Bible
 
 The text of the World English Bible, as plain UTF-8 text, gzipped: 1402 chapters,
-42 234 lines, 4 988 246 bytes unpacked. It is the input of the `wordcount` demo:
+42 234 lines, 4 988 246 bytes unpacked. It is the input of the `wordcount` demo.
+Submitted to a running master (`submit` unpacks the `.gz` before uploading it):
 
 ```sh
 ./bin/distributed submit wordcount -f input=data/web.txt.gz -o top=20 --wait
+```
+
+Or run in this process, without a master; `local` reads the file as it is, so
+unpack it first (two commands):
+
+```sh
 gunzip -c data/web.txt.gz > /tmp/web.txt
 ./bin/distributed local wordcount -o input=/tmp/web.txt -o top=20
 ```

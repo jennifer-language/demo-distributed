@@ -132,7 +132,7 @@ func refs() {
 
 # Lease the next task for a node; "" when there is none.
 func leaseNext(s as State, nodeId as string, now as int) {
-    def id as string init pick($s, $nodeId);
+    def id as string init pick($s, $nodeId, 0);
     if ($id != "") {
         $s = grant($s, $id, $nodeId, 0, $now);
     }
@@ -158,7 +158,7 @@ func resultOf(s as State, taskId as string) {
 func runToEnd(s as State, nodeId as string, now as int) {
     def guard as int init 0;
     while (not isIdle($s) and $guard < 100000) {
-        def id as string init pick($s, $nodeId);
+        def id as string init pick($s, $nodeId, 0);
         if ($id == "") {
             # Planning more may also end a job (a kind that fails to plan).
             $s = refill($s, $now);
@@ -216,15 +216,25 @@ func cancelTwice() {
     $s = cancel($s, "j1", 2);
 }
 
+# Tasks queued for a kind, over its jobs' queues.
+func kindQueued(s as State, kindName as string) {
+    def n as int init 0;
+    for (def id in $s.order[$kindName]) {
+        $n = $n + queue.size($s.queues[$id]);
+    }
+    return $n;
+}
+
 # --- construction and submission ------------------------------------------------
 
 func testCreateRejectsBadLimits() {
     testing.assertThrows("badLimits", "state");
 }
 
-func testCreateMakesAQueuePerKind() {
+func testCreateMakesAnOrderPerKind() {
     def s as State init fresh();
-    testing.assertEqual(maps.keys($s.queues), ["sum", "forever", "brittle"]);
+    testing.assertEqual(maps.keys($s.order), ["sum", "forever", "brittle"]);
+    testing.assertEqual(len($s.queues), 0);
     testing.assertTrue(isIdle($s));
 }
 
@@ -244,7 +254,7 @@ func testSubmitPlansTheFirstWindow() {
     testing.assertEqual($j.planned, 2);
     testing.assertEqual($j.queued, 2);
     testing.assertFalse($j.planDone);
-    testing.assertEqual(queue.size($s.queues["sum"]), 2);
+    testing.assertEqual(kindQueued($s, "sum"), 2);
     testing.assertEqual(nextJobId($s), "j2");
     testing.assertFalse(isIdle($s));
 }
@@ -293,7 +303,7 @@ func testPickAndGrant() {
     def s as State init fresh();
     $s = register($s, "w1", refs(), 1, 0);
     $s = submit($s, "sum", 0, spec(100), 0);
-    testing.assertEqual(pick($s, "n1"), "j1.0");
+    testing.assertEqual(pick($s, "n1", 0), "j1.0");
     $s = grant($s, "j1.0", "n1", 0, 100);
     def t as Task init openTask($s, "j1.0");
     testing.assertEqual($t.status, TaskStatus.Leased);
@@ -302,7 +312,7 @@ func testPickAndGrant() {
     testing.assertEqual(job($s, "j1").status, JobStatus.Running);
     testing.assertEqual(job($s, "j1").startedMs, 100);
     testing.assertEqual(node($s, "n1").leased, 1);
-    testing.assertEqual(pick($s, "n1"), "j1.1");
+    testing.assertEqual(pick($s, "n1", 0), "j1.1");
 }
 
 func testGrantRefusesALeasedTask() {
@@ -314,14 +324,14 @@ func testPickPrefersPriorityAcrossQueues() {
     $s = register($s, "w1", refs(), 1, 0);
     $s = submit($s, "sum", 1, spec(100), 0);
     $s = submit($s, "forever", 5, json.map(), 0);
-    testing.assertEqual(pick($s, "n1"), "j2.0");
+    testing.assertEqual(pick($s, "n1", 0), "j2.0");
 }
 
 func testPickServesOnlyTheNodesQueues() {
     def s as State init fresh();
     $s = register($s, "w1", ["forever@1.0.0"], 1, 0);
     $s = submit($s, "sum", 9, spec(100), 0);
-    testing.assertEqual(pick($s, "n1"), "");
+    testing.assertEqual(pick($s, "n1", 0), "");
 }
 
 func testPausedNodeGetsNothing() {
@@ -329,9 +339,9 @@ func testPausedNodeGetsNothing() {
     $s = register($s, "w1", refs(), 1, 0);
     $s = submit($s, "sum", 0, spec(100), 0);
     $s = control($s, "n1", "pause", 0);
-    testing.assertEqual(pick($s, "n1"), "");
+    testing.assertEqual(pick($s, "n1", 0), "");
     $s = control($s, "n1", "resume", 0);
-    testing.assertEqual(pick($s, "n1"), "j1.0");
+    testing.assertEqual(pick($s, "n1", 0), "j1.0");
 }
 
 func testSetPriorityReorders() {
@@ -339,9 +349,9 @@ func testSetPriorityReorders() {
     $s = register($s, "w1", refs(), 1, 0);
     $s = submit($s, "sum", 0, spec(100), 0);
     $s = submit($s, "sum", 0, spec(100), 0);
-    testing.assertEqual(pick($s, "n1"), "j1.0");
-    $s = setPriority($s, "j2", 3);
-    testing.assertEqual(pick($s, "n1"), "j2.0");
+    testing.assertEqual(pick($s, "n1", 0), "j1.0");
+    $s = setPriority($s, "j2", 3, 0);
+    testing.assertEqual(pick($s, "n1", 0), "j2.0");
 }
 
 # --- results --------------------------------------------------------------------
@@ -384,7 +394,7 @@ func testRunMatchesTheLocalRunner() {
     testing.assertEqual($c.jobsFinished, 2);
     testing.assertEqual($c.tasksQueued, 0);
     testing.assertEqual($c.tasksLeased, 0);
-    testing.assertEqual(len($s.tasks), 0);
+    testing.assertEqual(openTaskCount($s), 0);
 }
 
 func testResultsInAnyOrder() {
@@ -440,10 +450,10 @@ func testLateResultFromALostNodeStillCounts() {
     testing.assertEqual(openTask($s, "j1.0").status, TaskStatus.Queued);
     # Then n1's result arrives after all: first result wins, the queued copy is withdrawn.
     $s = complete($s, "j1.0", "n1", json.map({"sum": 55}), 1, 1, $later + 1);
-    testing.assertFalse(maps.has($s.tasks, "j1.0"));
+    testing.assertFalse(accepts($s, "j1.0"));
     # Two nodes of one slot: a window of 4, so j1.1 .. j1.3 are still queued.
     testing.assertEqual(job($s, "j1").queued, 3);
-    testing.assertEqual(pick($s, "n2"), "j1.1");
+    testing.assertEqual(pick($s, "n2", 0), "j1.1");
     testing.assertEqual(json.asInt(job($s, "j1").acc, "/total"), 55);
 }
 
@@ -470,7 +480,7 @@ func testLeaseWithoutHeartbeatExpires() {
     $s = expire($s, defaults().leaseMs + defaults().nodeTimeoutMs);
     testing.assertEqual(openTask($s, "j1.0").status, TaskStatus.Queued);
     testing.assertEqual($s.retries, 1);
-    testing.assertEqual(queue.size($s.queues["sum"]), 2);
+    testing.assertEqual(kindQueued($s, "sum"), 2);
 }
 
 func testOnlyTheLeaseholderIsMeasured() {
@@ -496,17 +506,28 @@ func testUnitBudgetFollowsMeasurements() {
     $s = register($s, "w1", refs(), 1, 0);
     $s = submit($s, "sum", 0, spec(100000), 0);
     $s = leaseNext($s, "n1", 0);
-    # 10 units in 100 ms: 0.1 per ms; a 2000 ms task is 200 units.
-    $s = complete($s, "j1.0", "n1", json.map({"sum": 0}), 10, 100, 110);
+    # 50 units in 500 ms: 0.1 per ms; a 2000 ms task is 200 units, within 4 x 50.
+    $s = complete($s, "j1.0", "n1", json.map({"sum": 0}), 50, 500, 510);
     testing.assertEqual(unitBudget($s, "sum"), 200);
-    $s = refill($s, 200);
+    $s = refill($s, 600);
     def last as int init job($s, "j1").planned - 1;
     def p as json.Value init openTask($s, "j1.{$last}").payload;
     testing.assertEqual(json.asInt($p, "/hi") - json.asInt($p, "/lo") + 1, 200);
-    # A faster sample moves the average 30 % of the way: 0.7 * 0.1 + 0.3 * 1.0 = 0.37.
-    $s = leaseNext($s, "n1", 300);
-    $s = complete($s, "j1.1", "n1", json.map({"sum": 0}), 100, 100, 400);
-    testing.assertEqual(unitBudget($s, "sum"), 740);
+    # A faster sample moves the average 30 % of the way: 0.7 * 0.1 + 0.3 * 1.0 = 0.37,
+    # 740 units per task; the largest task so far (100) caps it at 400.
+    $s = leaseNext($s, "n1", 700);
+    $s = complete($s, "j1.1", "n1", json.map({"sum": 0}), 100, 100, 800);
+    testing.assertEqual(unitBudget($s, "sum"), 400);
+}
+
+func testBudgetGrowsAtMostFourfoldPerStep() {
+    # Tiny fast tasks suggest a huge rate; the budget still only quadruples.
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100000000), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = complete($s, "j1.0", "n1", json.map({"sum": 0}), 10, 1, 2);
+    testing.assertEqual(unitBudget($s, "sum"), GROWTH * 10);
 }
 
 # --- failures, expiry and lost nodes --------------------------------------------
@@ -516,7 +537,7 @@ func testReportedFailureRequeuesThenFailsTheJob() {
     $s = register($s, "w1", refs(), 1, 0);
     $s = submit($s, "sum", 0, spec(100), 0);
     for (def attempt in 1..defaults().maxAttempts + 1) {
-        testing.assertEqual(pick($s, "n1"), "j1.0");
+        testing.assertEqual(pick($s, "n1", 0), "j1.0");
         $s = grant($s, "j1.0", "n1", 0, $attempt);
         $s = reportFailure($s, "j1.0", "n1", "limit", "too big", $attempt);
     }
@@ -526,8 +547,8 @@ func testReportedFailureRequeuesThenFailsTheJob() {
     testing.assertEqual($s.retries, 2);
     testing.assertEqual(node($s, "n1").failed, 3);
     testing.assertEqual(node($s, "n1").leased, 0);
-    testing.assertEqual(len($s.tasks), 0);
-    testing.assertEqual(queue.size($s.queues["sum"]), 0);
+    testing.assertEqual(openTaskCount($s), 0);
+    testing.assertEqual(kindQueued($s, "sum"), 0);
 }
 
 func testFailureFromANonHolderIsIgnored() {
@@ -583,7 +604,7 @@ func testDrainFinishesLeasesThenLeaves() {
     $s = leaseNext($s, "n1", 0);
     $s = control($s, "n1", "drain", 1);
     testing.assertEqual(node($s, "n1").status, NodeStatus.Draining);
-    testing.assertEqual(pick($s, "n1"), "");
+    testing.assertEqual(pick($s, "n1", 0), "");
     $s = complete($s, "j1.0", "n1", json.map({"sum": 55}), 1, 1, 2);
     testing.assertEqual(node($s, "n1").status, NodeStatus.Gone);
     testing.assertEqual(job($s, "j1").done, 1);
@@ -620,7 +641,7 @@ func testCancelDropsTasksAndIgnoresLateResults() {
     def j as Job init job($s, "j1");
     testing.assertEqual($j.status, JobStatus.Cancelled);
     testing.assertEqual($j.finishedMs, 5);
-    testing.assertEqual(len($s.tasks), 0);
+    testing.assertEqual(openTaskCount($s), 0);
     testing.assertEqual(node($s, "n1").leased, 0);
     testing.assertFalse(accepts($s, "j1.0"));
     $s = complete($s, "j1.0", "n1", json.map({"sum": 55}), 1, 1, 6);
@@ -733,9 +754,9 @@ func testRestoreRequeuesLeasesAndForgetsNodes() {
     testing.assertEqual(openTask($after, "j1.1").attempts, 1);
     testing.assertEqual(node($after, "n1").status, NodeStatus.Gone);
     testing.assertEqual(node($after, "n1").leased, 0);
-    testing.assertEqual(len($after.tasks), len($before.tasks));
+    testing.assertEqual(openTaskCount($after), openTaskCount($before));
     # The queue holds exactly the open tasks, in serving order.
-    testing.assertEqual(queue.size($after.queues["sum"]), len($after.tasks));
+    testing.assertEqual(kindQueued($after, "sum"), openTaskCount($after));
 }
 
 func testRestoredRunEndsWithTheSameResult() {
@@ -758,7 +779,7 @@ func testRestoreFailsOpenJobsOfAMissingKind() {
     $after = restore(defaults(), $kindsNow, throughText($s), 1000);
     testing.assertEqual(job($after, "j1").status, JobStatus.Failed);
     testing.assertEqual(job($after, "j1").error, "kind forever is not in this build");
-    testing.assertEqual(len($after.tasks), 0);
+    testing.assertEqual(openTaskCount($after), 0);
 }
 
 func testRestoreRejectsMalformedSnapshots() {
@@ -778,4 +799,133 @@ func testEmptySnapshotRestoresAnEmptyState() {
     def after as State init restore(defaults(), fresh().kinds, throughText(fresh()), 0);
     testing.assertTrue(isIdle($after));
     testing.assertEqual(nextJobId($after), "j1");
+}
+
+# --- planning in serving order --------------------------------------------------
+
+func testEveryOpenJobHasTasksReady() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 2, 0);
+    for (def i in 0..30) {
+        $s = submit($s, "sum", 0, spec(1000), 0);
+    }
+    # Window 4 shared by 30 jobs: each keeps at least minWindow (2) ready.
+    for (def id in $s.jobOrder) {
+        testing.assertTrue(job($s, $id).queued >= 2);
+    }
+    testing.assertTrue(kindQueued($s, "sum") <= 4 + 2 * 30);
+}
+
+func testEqualPriorityJobsShareTheSlots() {
+    # An endless job and a later one of the same priority: the later one is not
+    # starved; with two slots each job holds one.
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 2, 0);
+    $s = submit($s, "forever", 0, json.map(), 0);
+    $s = submit($s, "forever", 0, json.map(), 0);
+    $s = leaseNext($s, "n1", 1);
+    $s = leaseNext($s, "n1", 1);
+    testing.assertEqual(job($s, "j1").leased, 1);
+    testing.assertEqual(job($s, "j2").leased, 1);
+}
+
+func testHigherPriorityGoesFirst() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 2, 0);
+    $s = submit($s, "forever", 0, json.map(), 0);
+    $s = submit($s, "forever", 1, json.map(), 0);
+    $s = leaseNext($s, "n1", 1);
+    $s = leaseNext($s, "n1", 1);
+    testing.assertEqual(job($s, "j2").leased, 2);
+    testing.assertEqual(job($s, "j1").leased, 0);
+}
+
+func testJobsOfDifferentPriorityBothFinish() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 2, 0);
+    $s = submit($s, "sum", 1, spec(30), 0);
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    # j1 has three tasks in all; j2 gets its share of the window of 4 as well.
+    testing.assertEqual(job($s, "j1").queued, 3);
+    testing.assertEqual(job($s, "j2").queued, 2);
+    $s = runToEnd($s, "n1", 1);
+    testing.assertEqual(json.asInt(job($s, "j1").result), 465);
+    testing.assertEqual(json.asInt(job($s, "j2").result), 500500);
+}
+
+func testRaisedJobGoesFirstAtOnce() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    testing.assertEqual(pick($s, "n1", 0), "j1.0");
+    $s = setPriority($s, "j2", 5, 0);
+    testing.assertEqual(pick($s, "n1", 0), "j2.0");
+}
+
+func testAgingCountsFromSubmission() {
+    # One level per minute: j1 (priority 0) waited three minutes longer than j2
+    # (priority 2), so it is served first though it had no tasks planned.
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 2, spec(1000), 0);
+    $s = cancel($s, "j1", 0);
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    $s = submit($s, "sum", 2, spec(1000), 180001);
+    testing.assertEqual(level($s, "j2", 180001), 3);
+    testing.assertEqual(level($s, "j3", 180001), 2);
+    testing.assertEqual(pick($s, "n1", 180001), "j2.0");
+}
+
+func testClosedTasksAreCompactedAway() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(5000), 0);
+    $s = runToEnd($s, "n1", 1);
+    testing.assertEqual(json.asInt(job($s, "j1").result), 12502500);
+    # 500 tasks were closed; the map holds only what is left since the last pass.
+    testing.assertTrue(len($s.tasks) <= 130);
+    testing.assertEqual(openTaskCount($s), 0);
+    testing.assertEqual(json.length(snapshot($s), "/tasks"), 0);
+}
+
+func testClearForgetsEndedJobsAndGoneNodes() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = register($s, "w2", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(10), 0);
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    $s = submit($s, "forever", 0, json.map(), 0);
+    $s = cancel($s, "j3", 1);
+    $s = leaseNext($s, "n1", 2);
+    $s = complete($s, "j1.0", "n1", json.map({"sum": 55}), 1, 1, 3);
+    $s = control($s, "n2", "leave", 4);
+    $s = clear($s);
+    testing.assertEqual($s.jobOrder, ["j2"]);
+    testing.assertEqual($s.nodeOrder, ["n1"]);
+    testing.assertEqual(nextJobId($s), "j4");
+    testing.assertEqual(nextNodeId($s), "n3");
+    # A late result for a forgotten job is ignored; the open job runs on.
+    testing.assertFalse(accepts($s, "j3.0"));
+    $s = runToEnd($s, "n1", 5);
+    testing.assertEqual(json.asInt(job($s, "j2").result), 500500);
+    testing.assertEqual(json.length(snapshot($s), "/jobs"), 1);
+}
+
+func testJobsTakeTurnsOnOneSlot() {
+    # One slot: a long job and two short ones of the same priority take turns, so
+    # the short ones finish while the long one is still running.
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    $s = submit($s, "sum", 0, spec(10), 0);
+    $s = submit($s, "sum", 0, spec(10), 0);
+    for (def t in 1..5) {
+        def id as string init pick($s, "n1", $t);
+        $s = grant($s, $id, "n1", 0, $t);
+        $s = complete($s, $id, "n1", resultOf($s, $id), 1, 1, $t);
+    }
+    testing.assertEqual(job($s, "j2").status, JobStatus.Finished);
+    testing.assertEqual(job($s, "j3").status, JobStatus.Finished);
+    testing.assertEqual(job($s, "j1").done, 2);
 }

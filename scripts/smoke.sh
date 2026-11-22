@@ -6,6 +6,7 @@
 # discovery, and jobs submitted from the command line, checked against the same jobs
 # run in one process (`distributed local`). In order:
 #
+#   0. sleep tasks shared by the workers' slots
 #   1. wordcount over the World English Bible (uploaded with the job) on two workers
 #   2. pi, with one worker killed (SIGKILL) in the middle: nothing lost, nothing twice
 #   3. a worker drained with SIGINT: finishes what it holds, exits 0
@@ -120,6 +121,12 @@ say "interpreter: $("$jennifer" version), ports $port/$dport"
 start_master
 start_worker w1 2
 start_worker w2 2
+
+# --- 0. sleep: four slots share eight half-second tasks ------------------------------
+say "sleep: 8 tasks of 500 ms on 4 slots"
+dist submit sleep -m "127.0.0.1:$port" -o ms=500 -o tasks=8 -w >"$tmp/sleep.out" 2>>"$tmp/submit.log" || fail "submit sleep"
+grep -q '"sleptMs": 4000' "$tmp/sleep.out" || fail "sleep: unexpected result"
+echo "   8 tasks, 4000 ms slept in all"
 
 # --- 1. wordcount over the corpus --------------------------------------------------
 say "wordcount over data/web.txt.gz"

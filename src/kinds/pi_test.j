@@ -90,11 +90,28 @@ func testBeginRejectsBadOptions() {
     testing.assertThrowsArgs("beginWith", ['{"digits": "many"}'], "value");
 }
 
-func testTaskWidthIsWholeEvaluations() {
+func testTaskWidthFollowsTheCost() {
     testing.assertEqual(widthFor(0), DEFAULT_TASK_DIGITS);
+    # From position 0 evaluations cost 1, 7, 13, ...: a budget of 1 buys one, of 8
+    # two, of 20 still two.
     testing.assertEqual(widthFor(1), 6);
-    testing.assertEqual(widthFor(50), 54);
-    testing.assertEqual(widthFor(MAX_TASK_DIGITS * 3), MAX_TASK_DIGITS);
+    testing.assertEqual(widthFor(8), 12);
+    testing.assertEqual(widthFor(20), 12);
+    testing.assertEqual(widthFor(math.MAX_INT // 2), MAX_TASK_DIGITS);
+}
+
+func testTheSameBudgetBuysFewerDigitsFurtherOut() {
+    def far as kind.Batch init plan(
+        json.map(),
+        json.map({"next": 60000, "end": MAX_POSITION}),
+        120008);
+    testing.assertEqual(json.asInt($far.payloads[0], "/count"), 12);
+    testing.assertEqual(cost(60000, 12), 60001 + 60007);
+}
+
+func testWorkReportsTheCost() {
+    def o as kind.Output init work(json.map({"start": 0, "count": 12}));
+    testing.assertEqual($o.units, 8);
 }
 
 func testFiniteJobPlansExactlyItsDigits() {
@@ -169,7 +186,8 @@ func testLocalRunFromAnOffset() {
         18,
         0);
     testing.assertEqual($run.output, reference("pi-hex-0-1024.txt")[700..760]);
-    testing.assertEqual($run.tasks, 4);
+    # A budget of 18 units buys one evaluation per task out here: ten tasks.
+    testing.assertEqual($run.tasks, 10);
 }
 
 func testEndlessLocalRunNeedsMaxTasks() {

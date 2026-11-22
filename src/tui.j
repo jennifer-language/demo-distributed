@@ -23,8 +23,9 @@
  *
  * **Keys.** `tab` (or left/right) moves between the job and node lists; up/down (or
  * `k`/`j`) selects. On a node: `p` pause or resume, `d` drain, `l` leave. On a job:
- * `x` cancel, `+`/`-` priority. `q` (or Ctrl-C) quits. Cancel and quit ask first:
- * `y` confirms, any other key backs out.
+ * `x` cancel, `+`/`-` priority. `c` clears ended jobs and gone nodes from the lists
+ * (their files stay). `q` (or Ctrl-C) quits. Cancel, clear and quit ask first: `y`
+ * confirms, any other key backs out.
  *
  * Units per second count worker time: what one slot gets through. Overhead is the
  * time from lease to result beyond the worker's compute time (network, queueing on
@@ -61,7 +62,7 @@ export def struct Info {
 /**
  * Something the operator asked for: `verb` on `target`. Node verbs: "pause",
  * "resume", "drain", "leave"; job verbs: "cancel", "priority" (`value` is the new
- * priority); "quit"; "" for nothing.
+ * priority); "clear"; "quit"; "" for nothing.
  * @field verb {string} the verb, "" for none
  * @field target {string} the node or job id
  * @field value {int} the new priority, for "priority"
@@ -136,6 +137,12 @@ export func onKey(ui as Ui, k as screen.Key, s as state.State) {
     }
     if ($k.name == "down" or ($k.name == "char" and $ch == "j")) {
         return Step{ui: move($ui, $s, 1), action: none()};
+    }
+    if ($k.name == "char" and $ch == "c") {
+        return ask(
+            $ui,
+            Action{verb: "clear", target: "", value: 0},
+            "clear ended jobs and gone nodes? y/n");
     }
     if ($k.name == "ctrl-c" or ($k.name == "char" and $ch == "q")) {
         return ask($ui, Action{verb: "quit", target: "", value: 0}, "quit the master? y/n");
@@ -303,7 +310,7 @@ func noteFor(notes as map of string to string, j as state.Job) {
 # --- keys -----------------------------------------------------------------------
 
 def const HELP as string init "tab jobs/nodes  up/down select  p pause/resume  d drain  l leave  " +
-    "x cancel  +/- priority  q quit";
+    "x cancel  +/- priority  c clear  q quit";
 
 func none() {
     return Action{verb: "", target: "", value: 0};

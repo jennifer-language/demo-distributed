@@ -104,6 +104,11 @@ func workerParser() {
     $p = args.intFlag($p, "slots", "s", 0, "tasks run at once (0: one per CPU)");
     $p = args.flag($p, "queues", "q", "", "comma-separated queues to serve (default: all)");
     $p = args.flag($p, "name", "n", "", "node name (default: host name)");
+    $p = args.countFlag(
+        $p,
+        "verbose",
+        "v",
+        "log tasks: -v received, -vv also finished, -vvv also contents");
     $p = args.intFlag(
         $p,
         "discovery-port",
@@ -190,7 +195,8 @@ export func workerConfig(r as args.Result, envToken as string) {
         queues: queueList(args.asString($r, "queues")),
         name: args.asString($r, "name"),
         discoveryPort: checkPort("--discovery-port", args.asInt($r, "discovery-port"), false),
-        token: pickToken($r, $envToken)
+        token: pickToken($r, $envToken),
+        verbose: args.count($r, "verbose")
     };
 }
 

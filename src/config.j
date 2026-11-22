@@ -87,6 +87,8 @@ export def struct MasterConfig {
  * @field name {string} the node name shown on the master; "" for the host name
  * @field discoveryPort {int} UDP port discovery queries are sent to
  * @field token {string} shared secret; "" for none
+ * @field verbose {int} what to log about tasks: 0 nothing, 1 each task received,
+ *     2 also each task finished, 3 also payloads and results (shortened)
  */
 export def struct WorkerConfig {
     master as string,
@@ -94,7 +96,8 @@ export def struct WorkerConfig {
     queues as list of string,
     name as string,
     discoveryPort as int,
-    token as string
+    token as string,
+    verbose as int
 };
 
 /**

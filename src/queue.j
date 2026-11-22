@@ -20,7 +20,10 @@
  * needs re-sorting as time passes. With aging off the key is the priority itself.
  *
  * Update with the returned value, inside a function: `$q = queue.push($q, $e);`, which
- * updates in place (lint's L205 is silenced on `push` for that reason).
+ * updates in place (lint's L205 is silenced on `push` for that reason). A queue held
+ * inside a larger value (the scheduler's, in a map) is copied whenever it is handed
+ * to a function, so `state` runs push and pop on it in place itself; the order is
+ * `before` either way.
  * @module queue
  * @author mplx <jennifer@mplx.dev>
  * @license LGPL-3.0-only
@@ -44,10 +47,13 @@ export def struct Entry {
 
 /**
  * A queue. Build with `empty()`.
- * @field heap {list of Entry} the heap, best entry at index 0
+ * @field heap {list of Entry} the heap in its first `size` elements, best at index 0;
+ *     elements past `size` are left over from pops and mean nothing
+ * @field size {int} how many entries are queued
  */
 export def struct Queue {
-    heap as list of Entry
+    heap as list of Entry,
+    size as int
 };
 
 /**
@@ -56,7 +62,7 @@ export def struct Queue {
  */
 export func empty() {
     def none as list of Entry;
-    return Queue{heap: $none};
+    return Queue{heap: $none, size: 0};
 }
 
 /**
@@ -105,7 +111,7 @@ export func before(a as Entry, b as Entry) {
  * @return {int} the size
  */
 export func size(q as Queue) {
-    return len($q.heap);
+    return $q.size;
 }
 
 /**
@@ -115,7 +121,7 @@ export func size(q as Queue) {
  * @throws {Error} kind "queue" when the queue is empty
  */
 export func peek(q as Queue) {
-    if (len($q.heap) == 0) {
+    if ($q.size == 0) {
         throw Error{kind: "queue", message: "queue: peek on an empty queue"};
     }
     return $q.heap[0];
@@ -128,8 +134,13 @@ export func peek(q as Queue) {
  * @return {Queue} the updated queue
  */
 export func push(q as Queue, e as Entry) { # lint-disable: L205
-    $q.heap[] = $e;
-    def i as int init len($q.heap) - 1;
+    if ($q.size < len($q.heap)) {
+        $q.heap[$q.size] = $e;
+    } else {
+        $q.heap[] = $e;
+    }
+    $q.size = $q.size + 1;
+    def i as int init $q.size - 1;
     while ($i > 0) {
         def parent as int init ($i - 1) // 2;
         if (not before($q.heap[$i], $q.heap[$parent])) {
@@ -150,12 +161,11 @@ export func push(q as Queue, e as Entry) { # lint-disable: L205
  * @throws {Error} kind "queue" when the queue is empty
  */
 export func pop(q as Queue) {
-    def n as int init len($q.heap);
-    if ($n == 0) {
+    if ($q.size == 0) {
         throw Error{kind: "queue", message: "queue: pop on an empty queue"};
     }
-    $q.heap[0] = $q.heap[$n - 1];
-    $q.heap = $q.heap[..$n - 1];
+    $q.size = $q.size - 1;
+    $q.heap[0] = $q.heap[$q.size];
     $q = siftDown($q, 0);
     return $q;
 }
@@ -169,7 +179,7 @@ export func pop(q as Queue) {
  */
 export func removeTasks(q as Queue, taskIds as map of string to bool) {
     def kept as list of Entry;
-    for (def e in $q.heap) {
+    for (def e in $q.heap[..$q.size]) {
         if (not maps.has($taskIds, $e.taskId)) {
             $kept[] = $e;
         }
@@ -186,7 +196,7 @@ export func removeTasks(q as Queue, taskIds as map of string to bool) {
  */
 export func removeJob(q as Queue, jobSeq as int) {
     def kept as list of Entry;
-    for (def e in $q.heap) {
+    for (def e in $q.heap[..$q.size]) {
         if ($e.jobSeq != $jobSeq) {
             $kept[] = $e;
         }
@@ -204,7 +214,7 @@ export func removeJob(q as Queue, jobSeq as int) {
 export func ordered(q as Queue) {
     def out as list of Entry;
     def rest as Queue init $q;
-    while (len($rest.heap) > 0) {
+    while ($rest.size > 0) {
         $out[] = $rest.heap[0];
         $rest = pop($rest);
     }
@@ -214,7 +224,7 @@ export func ordered(q as Queue) {
 # --- heap internals -------------------------------------------------------------
 
 func heapify(entries as list of Entry) {
-    def q as Queue init Queue{heap: $entries};
+    def q as Queue init Queue{heap: $entries, size: len($entries)};
     def i as int init len($entries) // 2 - 1;
     while ($i >= 0) {
         $q = siftDown($q, $i);
@@ -224,7 +234,7 @@ func heapify(entries as list of Entry) {
 }
 
 func siftDown(q as Queue, start as int) {
-    def n as int init len($q.heap);
+    def n as int init $q.size;
     def i as int init $start;
     while (true) {
         def best as int init $i;

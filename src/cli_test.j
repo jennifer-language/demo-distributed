@@ -251,3 +251,10 @@ func testLocalRunReportsAFailedJob() {
     testing.assertEqual(main(["distributed", "local", "wordcount"]), 1);
     testing.assertEqual(main(["distributed", "local", "pi", "-o", "digits=x"]), 1);
 }
+
+func testWorkerVerbosity() {
+    testing.assertEqual(workerFrom("").verbose, 0);
+    testing.assertEqual(workerFrom("-v").verbose, 1);
+    testing.assertEqual(workerFrom("-vvv").verbose, 3);
+    testing.assertEqual(workerFrom("-v --verbose").verbose, 2);
+}

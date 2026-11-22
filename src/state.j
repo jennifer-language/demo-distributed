@@ -38,14 +38,21 @@
  * leased, to anyone) and its job is still open; any later copy is ignored. Work
  * that arrives after a lease expired is therefore not wasted.
  *
- * **Lazy planning.** Each open job keeps up to a window of queued tasks: twice the
- * active slots that serve its kind, at least `minWindow`. `refill` asks the kind
- * for more as tasks are leased. Task size comes from measurement: the master keeps
- * a moving average of units per compute millisecond per kind and asks for tasks of
- * about `taskMs`.
+ * **Lazy planning.** Each kind has a window of queued tasks: twice the active slots
+ * that serve it, at least `minWindow`, shared by its open jobs, so every open job
+ * has a few tasks ready; `refill` plans more as tasks are leased.
+ *
+ * **Who goes next** (`pick`): the job with the highest priority level (priority,
+ * plus one level per `agingMs` waited since submission); among jobs of one level,
+ * the one with the fewest tasks out on leases, then the one served longest ago, so
+ * they take turns; then the older. An endless job never starves another of its
+ * level. Task
+ * size comes from measurement: the master keeps a moving average of units per
+ * compute millisecond per kind and asks for tasks of about `taskMs`.
  *
  * **Cost.** Every mutation is written as `$s = f($s, ...); return $s;`, never
- * `return f($s, ...)`, which would copy the whole state.
+ * `return f($s, ...)`, and no other argument of such a call reads `$s` (compute it
+ * into a local first): either would copy the whole state.
  *
  * Errors: `"state"` for an unknown id or a transition that is not allowed. A kind
  * that throws while planning, merging or finishing fails its job instead of the
@@ -86,11 +93,14 @@ export def enum JobStatus {
 };
 
 /**
- * Where an open task is: waiting in its queue, or leased to a worker's slot.
+ * Where a task is: waiting in its queue, leased to a worker's slot, or closed (done,
+ * or dropped with its job). A closed task stays in the map only until the next
+ * compaction (see `State.closedTasks`); it is never open again.
  */
 export def enum TaskStatus {
     Queued,
-    Leased
+    Leased,
+    Closed
 };
 
 /**
@@ -149,6 +159,7 @@ export def struct Limits {
  * @field error {string} why it failed, "" otherwise
  * @field submittedMs {int} when it was submitted
  * @field startedMs {int} when its first task was leased, 0 before
+ * @field lastLeasedMs {int} when a task of it was last leased, 0 before
  * @field finishedMs {int} when it ended, 0 before
  */
 export def struct Job {
@@ -171,6 +182,7 @@ export def struct Job {
     error as string,
     submittedMs as int,
     startedMs as int,
+    lastLeasedMs as int,
     finishedMs as int
 };
 
@@ -236,14 +248,21 @@ export def struct Node {
  * @field overheadMs {int} lease-to-result milliseconds beyond compute (results from
  *     the leaseholder only)
  * @field unitsPerMs {float} moving average of units per compute millisecond
+ * @field largest {int} the most units one task had, so far
  */
 export def struct KindStats {
     tasks as int,
     units as int,
     computeMs as int,
     overheadMs as int,
-    unitsPerMs as float
+    unitsPerMs as float,
+    largest as int
 };
+
+/**
+ * How much bigger than the largest task measured so far the next tasks may be.
+ */
+export def const GROWTH as int init 4;
 
 /**
  * Totals for display.
@@ -273,12 +292,19 @@ export def struct Counts {
  * @field nextNode {int} the last node number used
  * @field jobs {map of string to Job} every job, by id
  * @field jobOrder {list of string} job ids in submission order
- * @field tasks {map of string to Task} the open tasks, by id
- * @field queues {map of string to queue.Queue} one queue per kind
+ * @field tasks {map of string to Task} the open tasks by id, and closed ones not yet
+ *     compacted away (removing one at a time would rebuild the map each time)
+ * @field queues {map of string to queue.Queue} one queue per open job, its queued
+ *     tasks in planning order
  * @field nodes {map of string to Node} every node, by id
  * @field nodeOrder {list of string} node ids in registration order
  * @field stats {map of string to KindStats} measurements per kind
  * @field retries {int} tasks put back in a queue after a lease ended without a result
+ * @field closedTasks {int} closed tasks still in `tasks`; past half of it, they are
+ *     removed in one pass
+ * @field order {map of string to list of string} each kind's open jobs in serving
+ *     order (priority, aged from submission, then submission), kept as jobs come and
+ *     go; the order planning walks
  */
 export def struct State {
     limits as Limits,
@@ -292,7 +318,9 @@ export def struct State {
     nodes as map of string to Node,
     nodeOrder as list of string,
     stats as map of string to KindStats,
-    retries as int
+    retries as int,
+    closedTasks as int,
+    order as map of string to list of string
 };
 
 # --- construction ---------------------------------------------------------------
@@ -343,16 +371,19 @@ export func create(limits as Limits, kinds as map of string to kind.Kind) {
         nodes: {},
         nodeOrder: [],
         stats: {},
-        retries: 0
+        retries: 0,
+        closedTasks: 0,
+        order: {}
     };
     for (def name in $kinds) {
-        $s.queues[$name] = queue.empty();
+        $s.order[$name] = [];
         $s.stats[$name] = KindStats{
             tasks: 0,
             units: 0,
             computeMs: 0,
             overheadMs: 0,
-            unitsPerMs: 0.0
+            unitsPerMs: 0.0,
+            largest: 0
         };
     }
     return $s;
@@ -416,10 +447,25 @@ export func node(s as State, id as string) {
  * @throws {Error} kind "state" when no such task is open
  */
 export func openTask(s as State, id as string) {
-    if (not maps.has($s.tasks, $id)) {
+    if (not isOpenTask($s, $id)) {
         fail("no open task " + $id);
     }
     return $s.tasks[$id];
+}
+
+/**
+ * How many tasks are open (queued or leased).
+ * @param s {State} the state
+ * @return {int} the count
+ */
+export func openTaskCount(s as State) {
+    def n as int init 0;
+    for (def id in $s.tasks) {
+        if ($s.tasks[$id].status != TaskStatus.Closed) {
+            $n = $n + 1;
+        }
+    }
+    return $n;
 }
 
 /**
@@ -453,33 +499,90 @@ export func servable(s as State, refs as list of string) {
 }
 
 /**
- * The task a node should get next, or "" when there is none for it: the best head
- * among the queues it serves. Only an active node gets work.
+ * The task a node should get next, or "" when there is none for it. Among the open
+ * jobs of the kinds it serves that have tasks queued: the highest priority level
+ * (priority, plus one per `agingMs` waited since submission), then, within a level,
+ * the job with the fewest tasks out on leases, then the one served longest ago, so
+ * jobs of equal priority share the slots in turn; then the older job. Within a job,
+ * tasks go in planning order. Only an active node gets work.
  * @param s {State} the state
  * @param nodeId {string} the asking node
+ * @param now {int} the time, ms (for aging)
  * @return {string} a task id, or ""
  * @throws {Error} kind "state" for an unknown node
  */
-export func pick(s as State, nodeId as string) {
+export func pick(s as State, nodeId as string, now as int) {
     def n as Node init node($s, $nodeId);
     if ($n.status != NodeStatus.Active) {
         return "";
     }
-    def found as bool init false;
-    def best as queue.Entry;
+    def best as Rank init Rank{id: "", level: 0, leased: 0, lastLeasedMs: 0, seq: 0};
     for (def name in $n.queues) {
-        if (queue.size($s.queues[$name]) > 0) {
-            def head as queue.Entry init queue.peek($s.queues[$name]);
-            if (not $found or queue.before($head, $best)) {
-                $best = $head;
-                $found = true;
+        for (def id in $s.order[$name]) {
+            if ($s.jobs[$id].queued == 0) {
+                continue;
+            }
+            def r as Rank init rank($s, $id, $now);
+            if ($best.id == "" or ahead($r, $best)) {
+                $best = $r;
             }
         }
     }
-    if (not $found) {
+    if ($best.id == "") {
         return "";
     }
-    return $best.taskId;
+    return queue.peek($s.queues[$best.id]).taskId;
+}
+
+/**
+ * A job's priority level at a time: its priority, plus one per `agingMs` it has
+ * waited since submission when aging is on.
+ * @param s {State} the state
+ * @param jobId {string} the job
+ * @param now {int} the time, ms
+ * @return {int} the level
+ */
+export func level(s as State, jobId as string, now as int) {
+    def p as int init $s.jobs[$jobId].priority;
+    if ($s.limits.agingMs > 0) {
+        $p = $p + math.max(0, $now - $s.jobs[$jobId].submittedMs) // $s.limits.agingMs;
+    }
+    return $p;
+}
+
+# What `pick` compares a job by, worked out once per job and pick.
+def struct Rank {
+    id as string,
+    level as int,
+    leased as int,
+    lastLeasedMs as int,
+    seq as int
+};
+
+func rank(s as State, jobId as string, now as int) {
+    return Rank{
+        id: $jobId,
+        level: level($s, $jobId, $now),
+        leased: $s.jobs[$jobId].leased,
+        lastLeasedMs: $s.jobs[$jobId].lastLeasedMs,
+        seq: $s.jobs[$jobId].seq
+    };
+}
+
+# Whether job `a` is served before job `b`: higher level; then fewer leases out;
+# then the one served longer ago (so jobs of one level take turns even on one-slot
+# nodes, where a finished task leaves every job with nothing out); then the older.
+func ahead(a as Rank, b as Rank) {
+    if ($a.level != $b.level) {
+        return $a.level > $b.level;
+    }
+    if ($a.leased != $b.leased) {
+        return $a.leased < $b.leased;
+    }
+    if ($a.lastLeasedMs != $b.lastLeasedMs) {
+        return $a.lastLeasedMs < $b.lastLeasedMs;
+    }
+    return $a.seq < $b.seq;
 }
 
 /**
@@ -489,7 +592,7 @@ export func pick(s as State, nodeId as string) {
  * @return {bool} true when `complete` would merge it
  */
 export func accepts(s as State, taskId as string) {
-    if (not maps.has($s.tasks, $taskId)) {
+    if (not isOpenTask($s, $taskId)) {
         return false;
     }
     return isOpen($s.jobs[$s.tasks[$taskId].jobId]);
@@ -507,7 +610,8 @@ export func outbox(s as State, jobId as string) {
 
 /**
  * The size budget for this kind's next tasks: measured units per millisecond times
- * the target task duration, or 0 (the kind's default) before any measurement.
+ * the target task duration, at most `GROWTH` times the largest task so far, or 0
+ * (the kind's default) before any measurement.
  * @param s {State} the state
  * @param kindName {string} the kind
  * @return {int} units per task, 0 for the kind's default
@@ -517,7 +621,16 @@ export func unitBudget(s as State, kindName as string) {
     if ($st.tasks == 0 or $st.unitsPerMs <= 0.0) {
         return 0;
     }
-    return math.max(1, math.round($st.unitsPerMs * convert.toFloat($s.limits.taskMs)));
+    def budget as int init math.max(
+        1,
+        math.round($st.unitsPerMs * convert.toFloat($s.limits.taskMs)));
+    # Never far beyond what was measured: an estimate from small tasks can be badly
+    # off for big ones (a kind whose units do not track its cost), and one task too
+    # big ties up a slot for that long. Sizes grow GROWTH times per round of tasks.
+    if ($st.largest > 0) {
+        $budget = math.min($budget, GROWTH * $st.largest);
+    }
+    return $budget;
 }
 
 /**
@@ -647,24 +760,26 @@ export func submit(
         error: "",
         submittedMs: $now,
         startedMs: 0,
+        lastLeasedMs: 0,
         finishedMs: 0
     };
     $s.jobOrder[] = $id;
-    $s = refillJob($s, $id, $now);
+    $s.queues[$id] = queue.empty();
+    $s = enterOrder($s, $kindName, $id);
+    $s = refillKind($s, $kindName, $now);
     return $s;
 }
 
 /**
- * Top up every open job's queued tasks to its window.
+ * Plan tasks for every kind until its queue holds a window of them (see
+ * `refillKind`).
  * @param s {State} the state
  * @param now {int} the time, ms
  * @return {State} the updated state
  */
 export func refill(s as State, now as int) {
-    for (def id in $s.jobOrder) {
-        if (isOpen($s.jobs[$id]) and not $s.jobs[$id].planDone) {
-            $s = refillJob($s, $id, $now);
-        }
+    for (def name in $s.kinds) {
+        $s = refillKind($s, $name, $now);
     }
     return $s;
 }
@@ -683,33 +798,32 @@ export func cancel(s as State, jobId as string, now as int) {
         fail("job " + $jobId + " is not open");
     }
     $s = dropTasks($s, $jobId);
+    $s = retire($s, $jobId);
     $s.jobs[$jobId].status = JobStatus.Cancelled;
     $s.jobs[$jobId].finishedMs = $now;
     return $s;
 }
 
 /**
- * Change an open job's priority, for its queued tasks and those planned later.
+ * Change an open job's priority, for its queued tasks and those planned later, and
+ * plan for it if that moves it into the kind's window.
  * @param s {State} the state
  * @param jobId {string} the job
  * @param priority {int} the new priority
+ * @param now {int} the time, ms
  * @return {State} the updated state
  * @throws {Error} kind "state" for an unknown or closed job or a priority out of range
  */
-export func setPriority(s as State, jobId as string, priority as int) {
+export func setPriority(s as State, jobId as string, priority as int, now as int) {
     checkPriority($priority);
     def j as Job init job($s, $jobId);
     if (not isOpen($j)) {
         fail("job " + $jobId + " is not open");
     }
     $s.jobs[$jobId].priority = $priority;
-    $s.queues[$j.kind] = queue.removeJob($s.queues[$j.kind], $j.seq);
-    for (def id in $s.tasks) {
-        def t as Task init $s.tasks[$id];
-        if ($t.jobId == $jobId and $t.status == TaskStatus.Queued) {
-            $s.queues[$j.kind] = queue.push($s.queues[$j.kind], entryFor($s, $t));
-        }
-    }
+    $s = leaveOrder($s, $jobId);
+    $s = enterOrder($s, $j.kind, $jobId);
+    $s = refillKind($s, $j.kind, $now);
     return $s;
 }
 
@@ -726,6 +840,53 @@ export func markWritten(s as State, jobId as string, written as int) {
     job($s, $jobId);
     $s.jobs[$jobId].outbox = "";
     $s.jobs[$jobId].outputBytes = $s.jobs[$jobId].outputBytes + $written;
+    return $s;
+}
+
+/**
+ * Forget ended jobs (finished, failed, cancelled) and gone nodes: what an operator
+ * clears from view. Their output and result files are not touched, and job and node
+ * ids keep counting from where they were.
+ * @param s {State} the state
+ * @return {State} the updated state
+ */
+export func clear(s as State) {
+    def keptJobs as list of string;
+    def endedJobs as list of string;
+    for (def id in $s.jobOrder) {
+        if (isOpen($s.jobs[$id])) {
+            $keptJobs[] = $id;
+        } else {
+            $endedJobs[] = $id;
+        }
+    }
+    $s.jobs = maps.without($s.jobs, $endedJobs);
+    $s.jobOrder = $keptJobs;
+    def keptNodes as list of string;
+    def goneNodes as list of string;
+    for (def id in $s.nodeOrder) {
+        if ($s.nodes[$id].status == NodeStatus.Gone) {
+            $goneNodes[] = $id;
+        } else {
+            $keptNodes[] = $id;
+        }
+    }
+    $s.nodes = maps.without($s.nodes, $goneNodes);
+    $s.nodeOrder = $keptNodes;
+    # Closed tasks of the ended jobs go too: nothing may point at a forgotten job.
+    def stale as list of string;
+    for (def id in $s.tasks) {
+        if (not maps.has($s.jobs, $s.tasks[$id].jobId)) {
+            $stale[] = $id;
+        }
+    }
+    $s.tasks = maps.without($s.tasks, $stale);
+    $s.closedTasks = 0;
+    for (def id in $s.tasks) {
+        if ($s.tasks[$id].status == TaskStatus.Closed) {
+            $s.closedTasks = $s.closedTasks + 1;
+        }
+    }
     return $s;
 }
 
@@ -864,13 +1025,13 @@ export func grant(s as State, taskId as string, nodeId as string, slot as int, n
     if (node($s, $nodeId).status != NodeStatus.Active) {
         fail("node " + $nodeId + " is not active");
     }
-    def kindName as string init $s.jobs[$t.jobId].kind;
-    $s = unqueue($s, $kindName, $taskId);
+    $s = unqueue($s, $t.jobId, $taskId);
     $s.tasks[$taskId].status = TaskStatus.Leased;
     $s.tasks[$taskId].attempts = $t.attempts + 1;
     $s.tasks[$taskId].nodeId = $nodeId;
     $s.tasks[$taskId].slot = $slot;
     $s.tasks[$taskId].leasedMs = $now;
+    $s.jobs[$t.jobId].lastLeasedMs = $now;
     $s.tasks[$taskId].deadlineMs = $now + $s.limits.leaseMs;
     $s.jobs[$t.jobId].queued = $s.jobs[$t.jobId].queued - 1;
     $s.jobs[$t.jobId].leased = $s.jobs[$t.jobId].leased + 1;
@@ -986,7 +1147,7 @@ export func slotLost(s as State, nodeId as string, slot as int, now as int) {
         }
     }
     for (def id in $held) {
-        if (maps.has($s.tasks, $id)) {
+        if (isOpenTask($s, $id)) {
             $s = retry($s, $id, "slot connection lost", $now);
         }
     }
@@ -1014,7 +1175,7 @@ export func expire(s as State, now as int) {
         }
     }
     for (def id in $late) {
-        if (maps.has($s.tasks, $id)) {
+        if (isOpenTask($s, $id)) {
             $s = retry($s, $id, "lease expired", $now);
         }
     }
@@ -1052,7 +1213,13 @@ export func snapshot(s as State) {
         "retries": $s.retries
     });
     $doc = json.set($doc, "/jobs", json.list($jobs));
-    $doc = json.set($doc, "/tasks", json.list(maps.values($s.tasks)));
+    def open as list of Task;
+    for (def id in $s.tasks) {
+        if ($s.tasks[$id].status != TaskStatus.Closed) {
+            $open[] = $s.tasks[$id];
+        }
+    }
+    $doc = json.set($doc, "/tasks", json.list($open));
     $doc = json.set($doc, "/nodes", json.list($nodes));
     $doc = json.set($doc, "/stats", json.map($s.stats));
     return $doc;
@@ -1095,6 +1262,13 @@ export func restore(
         $s.jobs[$j.id] = $j;
         $s.jobOrder[] = $j.id;
     }
+    for (def id in $s.jobOrder) {
+        if (isOpen($s.jobs[$id])) {
+            def kindOf as string init $s.jobs[$id].kind;
+            $s.queues[$id] = queue.empty();
+            $s = enterOrder($s, $kindOf, $id);
+        }
+    }
     for (def i in 0..field.getLength($doc, "/nodes", "list", "state")) {
         def n as Node init readNode($doc, "/nodes/{$i}");
         $n.status = NodeStatus.Gone;
@@ -1109,7 +1283,8 @@ export func restore(
     }
     for (def i in 0..field.getLength($doc, "/tasks", "list", "state")) {
         def t as Task init readTask($doc, "/tasks/{$i}");
-        if (maps.has($s.jobs, $t.jobId) and isOpen($s.jobs[$t.jobId])) {
+        if ($t.status != TaskStatus.Closed and maps.has($s.jobs, $t.jobId) and
+            isOpen($s.jobs[$t.jobId])) {
             $t.status = TaskStatus.Queued;
             $t.nodeId = "";
             $t.slot = 0;
@@ -1117,8 +1292,8 @@ export func restore(
             $t.deadlineMs = 0;
             $s.tasks[$t.id] = $t;
             $s.jobs[$t.jobId].queued = $s.jobs[$t.jobId].queued + 1;
-            def kindName as string init $s.jobs[$t.jobId].kind;
-            $s.queues[$kindName] = queue.push($s.queues[$kindName], entryFor($s, $t));
+            def e as queue.Entry init entryFor($t);
+            $s = heapPush($s, $t.jobId, $e);
         }
     }
     return $s;
@@ -1145,6 +1320,7 @@ func readJob(doc as json.Value, p as string) {
         error: field.getString($doc, $p + "/error", "state"),
         submittedMs: field.getInt($doc, $p + "/submittedMs", "state"),
         startedMs: field.getInt($doc, $p + "/startedMs", "state"),
+        lastLeasedMs: optionalInt($doc, $p + "/lastLeasedMs"),
         finishedMs: field.getInt($doc, $p + "/finishedMs", "state")
     };
 }
@@ -1186,8 +1362,17 @@ func readStats(doc as json.Value, p as string) {
         units: field.getInt($doc, $p + "/units", "state"),
         computeMs: field.getInt($doc, $p + "/computeMs", "state"),
         overheadMs: field.getInt($doc, $p + "/overheadMs", "state"),
-        unitsPerMs: field.getFloat($doc, $p + "/unitsPerMs", "state")
+        unitsPerMs: field.getFloat($doc, $p + "/unitsPerMs", "state"),
+        largest: optionalInt($doc, $p + "/largest")
     };
+}
+
+# A field added after the snapshot format was fixed: absent in older snapshots.
+func optionalInt(doc as json.Value, p as string) {
+    if (not json.has($doc, $p)) {
+        return 0;
+    }
+    return field.getInt($doc, $p, "state");
 }
 
 /**
@@ -1217,6 +1402,7 @@ export func taskStatusOf(name as string) {
     match ($name) {
         when "Queued" { return TaskStatus.Queued; }
         when "Leased" { return TaskStatus.Leased; }
+        when "Closed" { return TaskStatus.Closed; }
     }
     fail("unknown task status " + $name);
 }
@@ -1262,20 +1448,110 @@ func checkPriority(priority as int) {
     }
 }
 
-func entryFor(s as State, t as Task) {
-    def j as Job init $s.jobs[$t.jobId];
-    return queue.entry($t.id, $j.priority, $j.seq, $t.index, $t.enqueuedMs, $s.limits.agingMs);
+# A task's place in its job's queue: planning order (a retried task goes back to its
+# place). Priority and fairness are decided between jobs, by `pick`.
+func entryFor(t as Task) {
+    return queue.entry($t.id, 0, 0, $t.index, 0, 0);
 }
 
 # Plan a job's tasks until its window is full, planning is over, or the kind has
 # nothing to hand out right now.
-func refillJob(s as State, jobId as string, now as int) {
+# Plan tasks for one kind: every open job keeps its share of the kind's window
+# queued (the window over the open jobs, at least `minWindow`), so each has tasks
+# ready for `pick` to choose from, and the queued total stays near the window, or
+# `minWindow` per job when there are many.
+func refillKind(s as State, kindName as string, now as int) {
+    def ids as list of string init $s.order[$kindName];
+    if (len($ids) == 0) {
+        return $s;
+    }
+    def w as int init window($s, $kindName);
+    def share as int init math.max($s.limits.minWindow, ($w + len($ids) - 1) // len($ids));
+    for (def id in $ids) {
+        if (isOpen($s.jobs[$id]) and not $s.jobs[$id].planDone and $s.jobs[$id].queued < $share) {
+            $s = planJob($s, $id, $share, $now);
+        }
+    }
+    return $s;
+}
+
+# Put an open job into its kind's serving order. The order depends on priority,
+# submission time and sequence only, so it changes when a job arrives, leaves, or
+# changes priority, never as time passes.
+func enterOrder(s as State, kindName as string, jobId as string) {
+    def mine as queue.Entry init jobEntry($s, $jobId);
+    def out as list of string;
+    def placed as bool init false;
+    for (def id in $s.order[$kindName]) {
+        if (not $placed and queue.before($mine, jobEntry($s, $id))) {
+            $out[] = $jobId;
+            $placed = true;
+        }
+        $out[] = $id;
+    }
+    if (not $placed) {
+        $out[] = $jobId;
+    }
+    $s.order[$kindName] = $out;
+    return $s;
+}
+
+# A job ended: out of its kind's order, its queue gone.
+func retire(s as State, jobId as string) {
+    $s = leaveOrder($s, $jobId);
+    $s.queues = maps.without($s.queues, [$jobId]);
+    return $s;
+}
+
+func leaveOrder(s as State, jobId as string) {
+    def kindName as string init $s.jobs[$jobId].kind;
+    def out as list of string;
+    for (def id in $s.order[$kindName]) {
+        if ($id != $jobId) {
+            $out[] = $id;
+        }
+    }
+    $s.order[$kindName] = $out;
+    return $s;
+}
+
+func jobEntry(s as State, jobId as string) {
+    def j as Job init $s.jobs[$jobId];
+    return queue.entry($jobId, $j.priority, $j.seq, 0, $j.submittedMs, $s.limits.agingMs);
+}
+
+func isOpenTask(s as State, taskId as string) {
+    return maps.has($s.tasks, $taskId) and $s.tasks[$taskId].status != TaskStatus.Closed;
+}
+
+# Close a task: it is never open again. The map is compacted in one pass once
+# closed tasks are more than half of it, so closing costs O(1) amortized instead of
+# a map rebuild each time.
+func markClosed(s as State, taskId as string) {
+    $s.tasks[$taskId].status = TaskStatus.Closed;
+    $s.tasks[$taskId].payload = nullValue();
+    $s.closedTasks = $s.closedTasks + 1;
+    if ($s.closedTasks > 64 and $s.closedTasks * 2 > len($s.tasks)) {
+        def closed as list of string;
+        for (def id in $s.tasks) {
+            if ($s.tasks[$id].status == TaskStatus.Closed) {
+                $closed[] = $id;
+            }
+        }
+        $s.tasks = maps.without($s.tasks, $closed);
+        $s.closedTasks = 0;
+    }
+    return $s;
+}
+
+# Plan a job's tasks until it has `want` queued, planning is over, or the kind has
+# nothing to hand out right now.
+func planJob(s as State, jobId as string, want as int, now as int) {
     def kindName as string init $s.jobs[$jobId].kind;
     def k as kind.Kind init $s.kinds[$kindName];
-    def w as int init window($s, $kindName);
     def budget as int init unitBudget($s, $kindName);
     def more as bool init true;
-    while ($more and not $s.jobs[$jobId].planDone and $s.jobs[$jobId].queued < $w) {
+    while ($more and not $s.jobs[$jobId].planDone and $s.jobs[$jobId].queued < $want) {
         def b as kind.Batch;
         def problem as string init "";
         try {
@@ -1320,22 +1596,77 @@ func addTask(s as State, jobId as string, payload as json.Value, now as int) {
         enqueuedMs: $now
     };
     $s.tasks[$t.id] = $t;
-    def kindName as string init $s.jobs[$jobId].kind;
-    $s.queues[$kindName] = queue.push($s.queues[$kindName], entryFor($s, $t));
+    def e as queue.Entry init entryFor($t);
+    $s = heapPush($s, $jobId, $e);
     $s.jobs[$jobId].planned = $index + 1;
     $s.jobs[$jobId].queued = $s.jobs[$jobId].queued + 1;
     return $s;
 }
 
-# Take a task out of its kind's queue: a pop when it is the head (the usual case,
-# after `pick`), else a rebuild.
-func unqueue(s as State, kindName as string, taskId as string) {
-    # Read through the state, not a local copy: a copy of the queue costs O(n).
-    if (queue.size($s.queues[$kindName]) > 0 and
-        queue.peek($s.queues[$kindName]).taskId == $taskId) {
-        $s.queues[$kindName] = queue.pop($s.queues[$kindName]);
+# Push and pop on a job's queue in place. Handing the queue to `queue.push` /
+# `queue.pop` would copy it (a value inside the state's map) on every task; here the
+# heap is written through `$s.queues[k].heap[i]`, which does not copy. Same order as
+# `queue.before`, same layout as `queue.Queue` (the heap in the first `size` slots).
+func heapPush(s as State, jobId as string, e as queue.Entry) {
+    def n as int init $s.queues[$jobId].size;
+    if ($n < len($s.queues[$jobId].heap)) {
+        $s.queues[$jobId].heap[$n] = $e;
     } else {
-        $s.queues[$kindName] = queue.removeTasks($s.queues[$kindName], {$taskId: true});
+        $s.queues[$jobId].heap[] = $e;
+    }
+    $s.queues[$jobId].size = $n + 1;
+    def i as int init $n;
+    while ($i > 0) {
+        def parent as int init ($i - 1) // 2;
+        if (not queue.before($s.queues[$jobId].heap[$i], $s.queues[$jobId].heap[$parent])) {
+            return $s;
+        }
+        $s = heapSwap($s, $jobId, $i, $parent);
+        $i = $parent;
+    }
+    return $s;
+}
+
+func heapPop(s as State, jobId as string) {
+    def n as int init $s.queues[$jobId].size - 1;
+    $s.queues[$jobId].size = $n;
+    $s.queues[$jobId].heap[0] = $s.queues[$jobId].heap[$n];
+    def i as int init 0;
+    while (true) {
+        def best as int init $i;
+        def left as int init 2 * $i + 1;
+        if ($left < $n and
+            queue.before($s.queues[$jobId].heap[$left], $s.queues[$jobId].heap[$best])) {
+            $best = $left;
+        }
+        if ($left + 1 < $n and
+            queue.before($s.queues[$jobId].heap[$left + 1], $s.queues[$jobId].heap[$best])) {
+            $best = $left + 1;
+        }
+        if ($best == $i) {
+            return $s;
+        }
+        $s = heapSwap($s, $jobId, $i, $best);
+        $i = $best;
+    }
+}
+
+func heapSwap(s as State, jobId as string, a as int, b as int) {
+    def t as queue.Entry init $s.queues[$jobId].heap[$a];
+    $s.queues[$jobId].heap[$a] = $s.queues[$jobId].heap[$b];
+    $s.queues[$jobId].heap[$b] = $t;
+    return $s;
+}
+
+# Take a task out of its job's queue: a pop when it is the head (the usual case,
+# after `pick`), else a rebuild.
+func unqueue(s as State, jobId as string, taskId as string) {
+    # Read through the state, not a local copy: a copy of the queue costs O(n).
+    if (queue.size($s.queues[$jobId]) > 0 and
+        queue.peek($s.queues[$jobId]).taskId == $taskId) {
+        $s = heapPop($s, $jobId);
+    } else {
+        $s.queues[$jobId] = queue.removeTasks($s.queues[$jobId], {$taskId: true});
     }
     return $s;
 }
@@ -1347,10 +1678,10 @@ func closeTask(s as State, taskId as string) {
         $s.jobs[$t.jobId].leased = $s.jobs[$t.jobId].leased - 1;
         $s = releaseLease($s, $t.nodeId);
     } else {
-        $s = unqueue($s, $s.jobs[$t.jobId].kind, $taskId);
+        $s = unqueue($s, $t.jobId, $taskId);
         $s.jobs[$t.jobId].queued = $s.jobs[$t.jobId].queued - 1;
     }
-    $s.tasks = maps.without($s.tasks, [$taskId]);
+    $s = markClosed($s, $taskId);
     return $s;
 }
 
@@ -1376,8 +1707,7 @@ func retry(s as State, taskId as string, reason as string, now as int) {
     $s.jobs[$t.jobId].leased = $s.jobs[$t.jobId].leased - 1;
     $s = releaseLease($s, $t.nodeId);
     if ($t.attempts >= $s.limits.maxAttempts) {
-        $s.tasks[$taskId].status = TaskStatus.Queued;
-        $s.tasks = maps.without($s.tasks, [$taskId]);
+        $s = markClosed($s, $taskId);
         $s = failJob(
             $s,
             $t.jobId,
@@ -1390,8 +1720,8 @@ func retry(s as State, taskId as string, reason as string, now as int) {
     $s.tasks[$taskId].nodeId = "";
     $s.tasks[$taskId].slot = 0;
     $s.tasks[$taskId].deadlineMs = 0;
-    def kindName as string init $s.jobs[$t.jobId].kind;
-    $s.queues[$kindName] = queue.push($s.queues[$kindName], entryFor($s, $s.tasks[$taskId]));
+    def e as queue.Entry init entryFor($s.tasks[$taskId]);
+    $s = heapPush($s, $t.jobId, $e);
     $s.jobs[$t.jobId].queued = $s.jobs[$t.jobId].queued + 1;
     $s.retries = $s.retries + 1;
     return $s;
@@ -1406,7 +1736,7 @@ func nodeGone(s as State, nodeId as string, reason as string, now as int) {
         }
     }
     for (def id in $held) {
-        if (maps.has($s.tasks, $id)) {
+        if (isOpenTask($s, $id)) {
             $s = retry($s, $id, $reason, $now);
         }
     }
@@ -1416,20 +1746,20 @@ func nodeGone(s as State, nodeId as string, reason as string, now as int) {
 # Remove every open task of a job: queued ones from the queue, leased ones from
 # their holders (a result that comes later is ignored).
 func dropTasks(s as State, jobId as string) {
-    def j as Job init $s.jobs[$jobId];
-    $s.queues[$j.kind] = queue.removeJob($s.queues[$j.kind], $j.seq);
+    $s.queues[$jobId] = queue.empty();
     def mine as list of string;
     for (def id in $s.tasks) {
-        if ($s.tasks[$id].jobId == $jobId) {
+        if ($s.tasks[$id].jobId == $jobId and $s.tasks[$id].status != TaskStatus.Closed) {
             $mine[] = $id;
         }
     }
     for (def id in $mine) {
         if ($s.tasks[$id].status == TaskStatus.Leased) {
-            $s = releaseLease($s, $s.tasks[$id].nodeId);
+            def holder as string init $s.tasks[$id].nodeId;
+            $s = releaseLease($s, $holder);
         }
+        $s = markClosed($s, $id);
     }
-    $s.tasks = maps.without($s.tasks, $mine);
     $s.jobs[$jobId].queued = 0;
     $s.jobs[$jobId].leased = 0;
     return $s;
@@ -1437,6 +1767,7 @@ func dropTasks(s as State, jobId as string) {
 
 func failJob(s as State, jobId as string, reason as string, now as int) {
     $s = dropTasks($s, $jobId);
+    $s = retire($s, $jobId);
     $s.jobs[$jobId].status = JobStatus.Failed;
     $s.jobs[$jobId].error = $reason;
     $s.jobs[$jobId].finishedMs = $now;
@@ -1462,6 +1793,7 @@ func finishIfDone(s as State, jobId as string, now as int) {
         $s = failJob($s, $jobId, "finish failed: " + $problem, $now);
         return $s;
     }
+    $s = retire($s, $jobId);
     $s.jobs[$jobId].result = $r;
     $s.jobs[$jobId].status = JobStatus.Finished;
     $s.jobs[$jobId].finishedMs = $now;
@@ -1481,6 +1813,7 @@ func measure(s as State, kindName as string, units as int, computeMs as int, ove
     }
     $st.tasks = $st.tasks + 1;
     $st.units = $st.units + $units;
+    $st.largest = math.max($st.largest, $units);
     $st.computeMs = $st.computeMs + math.max(0, $computeMs);
     $st.overheadMs = $st.overheadMs + math.max(0, $overheadMs);
     $s.stats[$kindName] = $st;

@@ -34,7 +34,7 @@ func sample() {
     for (def i in 0..3) {
         $s = state.submit($s, "pi", $i, json.map({"digits": 60}), 0);
     }
-    def id as string init state.pick($s, "n1");
+    def id as string init state.pick($s, "n1", 0);
     $s = state.grant($s, $id, "n1", 0, 10);
     return $s;
 }
@@ -134,7 +134,7 @@ func testPriorityStaysInRange() {
     def s as state.State init state.create(state.defaults(), kinds.registry());
     $s = state.submit($s, "pi", state.MAX_PRIORITY, json.map({"digits": 6}), 0);
     testing.assertEqual(onKey(initial(), ch("+"), $s).action.value, state.MAX_PRIORITY);
-    $s = state.setPriority($s, "j1", state.MIN_PRIORITY);
+    $s = state.setPriority($s, "j1", state.MIN_PRIORITY, 0);
     testing.assertEqual(onKey(initial(), ch("-"), $s).action.value, state.MIN_PRIORITY);
 }
 
@@ -188,7 +188,8 @@ func testKindRow() {
         units: 400,
         computeMs: 8000,
         overheadMs: 80,
-        unitsPerMs: 0.05
+        unitsPerMs: 0.05,
+        largest: 0
     };
     testing.assertEqual(
         kindRow("pi", $st),
@@ -216,4 +217,11 @@ func testVisibleJobsMatchTheFrame() {
     }
     def before as string init "j{30 - len($ids)} ";
     testing.assertFalse(strings.contains($text, "  " + $before));
+}
+
+func testClearAsksFirst() {
+    def st as Step init onKey(initial(), ch("c"), sample());
+    testing.assertEqual($st.action.verb, "");
+    testing.assertEqual($st.ui.message, "clear ended jobs and gone nodes? y/n");
+    testing.assertEqual(onKey($st.ui, ch("y"), sample()).action.verb, "clear");
 }

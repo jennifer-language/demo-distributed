@@ -59,7 +59,8 @@ func piState(digits as int) {
         units: 6,
         computeMs: 2000,
         overheadMs: 0,
-        unitsPerMs: 0.003
+        unitsPerMs: 0.003,
+        largest: 0
     };
     $s = state.register($s, "w", ["pi@1.0.0"], 1, 0);
     $s = state.submit($s, "pi", 0, json.map({"digits": $digits}), 0);
@@ -68,10 +69,10 @@ func piState(digits as int) {
 
 # Lease, work and complete one task. Units of 6 digits keep it quick.
 func step(s as state.State, now as int) {
-    def id as string init state.pick($s, "n1");
+    def id as string init state.pick($s, "n1", 0);
     if ($id == "") {
         $s = state.refill($s, $now);
-        $id = state.pick($s, "n1");
+        $id = state.pick($s, "n1", 0);
     }
     $s = state.grant($s, $id, "n1", 0, $now);
     def out as kind.Output init kind.work($s.kinds["pi"], $s.tasks[$id].payload);
@@ -177,7 +178,7 @@ func checkRecoveryAfterACrashMatchesAnUninterruptedRun(b as Backend) {
     $r = state.register($r, "w", ["pi@1.0.0"], 1, 100);
     def guard as int init 0;
     while (not state.isIdle($r) and $guard < 50) {
-        def id as string init state.pick($r, "n2");
+        def id as string init state.pick($r, "n2", 0);
         if ($id == "") {
             $r = state.refill($r, 101);
         } else {
