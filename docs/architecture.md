@@ -14,7 +14,8 @@ Words used throughout:
 - A **job** is one request to run a kind with some options (a *spec*).
 - A **task** is one piece of a job, run by one worker slot.
 - A **node** is a registered worker; a **slot** is one of its tasks-at-a-time.
-- A **lease** is a task handed to a slot, until its result comes back.
+- A **lease** is a task handed to a slot, until its result comes back. A slot holds
+  at most one lease, so a node never holds more tasks than it has slots.
 
 ```
 job:   Queued -> Running -> Finished | Failed | Cancelled
@@ -48,9 +49,11 @@ a slot asks, the master looks at the open jobs of the kinds that node serves and
 takes:
 
 1. the highest **priority level**: the job's priority (-100..100, `submit -P`) plus
-   one level per ten minutes it has waited since submission (aging, so low
-   priorities are never starved for ever; the master's `--aging` sets the step, 0
-   turns it off, and the screen shows an aged job's level as `0+1`);
+   one level per ten minutes it has waited since a task of it was last leased, or
+   since submission before that (aging, so low priorities are never starved for
+   ever; the master's `--aging` sets the step, 0 turns it off, and the screen shows
+   an aged job's level as `0+1`). Being served resets the wait, so a job served all
+   along keeps its priority's level;
 2. within a level, the job with the **fewest tasks out** on leases;
 3. then the job **served longest ago**;
 4. then the older job.
@@ -95,6 +98,9 @@ time, as a share of the whole. `pi` runs at well under 1 %.
 | What happens | What the master does |
 |---|---|
 | a task's work throws | the worker reports `Failed`; the task is queued again |
+| a result's units or compute time out of range (below) | refused; counts as a failure of the task |
+| a slot asks for a task while it holds one | refused (`Problem`) |
+| a slot attaches again | the task it held returns to the queue |
 | a slot's connection closes | that slot's lease returns to the queue at once |
 | a worker's control connection closes | the node is gone; all its leases return |
 | a worker goes silent (no heartbeat for 10 s) | the same |
@@ -104,7 +110,24 @@ time, as a share of the whole. `pi` runs at well under 1 %.
 | a kind's `plan`, `merge` or `finish` throws | that job fails; the master and other jobs carry on |
 
 Heartbeats (every 2 s) keep a node's leases alive, so a long task on a live worker
-keeps its lease.
+keeps its lease; a heartbeat answered with a command renews them too. Silence counts
+only while the master reads its events: time it spent busy (a long plan, merge or
+save) moves every node's last heartbeat and every lease's deadline forward by as
+much, so heartbeats queued meanwhile are not counted as missed.
+
+## Limits
+
+| Limit | Value | Past it |
+|---|---|---|
+| open jobs | 1000 | `Submit` refused, error kind `"limit"` |
+| ended jobs kept in memory | 1000 | the oldest forgotten once its output and result are written; its files stay |
+| gone nodes kept in memory | 100 | the oldest forgotten |
+| node name | 1..255 characters | `Hello` refused |
+| units in one result | 0..10^12 | result refused |
+| compute time in one result | 0..30 days, and at most the lease's age plus 1 s | result refused |
+
+A forgotten job is unknown to `Query` and is not in the snapshot. Measurement
+totals stop at 10^18 instead of overflowing, and task budgets at 10^12 units.
 
 ## Persistence
 
@@ -112,6 +135,7 @@ The master's memory is the truth; the store (`src/store.j`) is its record. When
 something changed it saves a snapshot of the whole state, at most every
 `--persist-ms` (500 ms), and on shutdown; after a restart it continues from the last
 snapshot: leased tasks go back to the queues, workers register again, jobs go on.
+The snapshot holds the jobs and nodes in memory (see Limits).
 Output a job produced after the last snapshot is cut back, and the tasks that
 produced it run again, so output is never duplicated. Details in
 [storage.md](storage.md).
@@ -131,7 +155,8 @@ keys (screen) ---- as events to its own inbox ------------------------->|  lease
 A connection task reads a request from its socket, sends the actor an `Event`
 carrying a reply channel, and writes the answer back. Commands for a worker (pause,
 drain, leave) are answered on its next heartbeat. The terminal screen runs inside
-the actor's loop, so the state is never copied to another task.
+the actor's loop, so the state is never copied to another task; the terminal is
+restored however the loop ends, an error included.
 
 The scheduler itself (`src/state.j`) is pure: no I/O and no clock, every function
 takes `now`. It is tested on its own, without sockets.

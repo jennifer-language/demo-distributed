@@ -29,32 +29,40 @@
  * accumulator and the task is dropped, so memory follows the work in flight, not
  * the work done; each job keeps its counters.
  *
- * **Leases.** A lease lasts `leaseMs` and every heartbeat of its node renews it, so a
- * long task on a live node keeps its lease. A lease ends without a result when its
- * node goes silent (`expire`), leaves, reports the task failed, or loses the slot's
- * connection (`slotLost`).
+ * **Leases.** One lease per slot: a node holds at most one task per slot, so never
+ * more than its slot count. A lease lasts `leaseMs` and every heartbeat of its node
+ * renews it, so a long task on a live node keeps its lease. A lease ends without a
+ * result when its node goes silent (`expire`), leaves, reports the task failed, or
+ * loses the slot's connection (`slotLost`). Time the master spent busy does not
+ * count as a node's silence (`excuse`).
  *
  * **First result wins.** A result is used if its task is still open (queued or
  * leased, to anyone) and its job is still open; any later copy is ignored. Work
- * that arrives after a lease expired is therefore not wasted.
+ * that arrives after a lease expired is therefore not wasted. A result's units and
+ * compute time are range-checked first (`resultError`).
  *
  * **Lazy planning.** Each kind has a window of queued tasks: twice the active slots
  * that serve it, at least `minWindow`, shared by its open jobs, so every open job
  * has a few tasks ready; `refill` plans more as tasks are leased.
  *
  * **Who goes next** (`pick`): the job with the highest priority level (priority,
- * plus one level per `agingMs` waited since submission); among jobs of one level,
- * the one with the fewest tasks out on leases, then the one served longest ago, so
- * they take turns; then the older. An endless job never starves another of its
- * level. Task
- * size comes from measurement: the master keeps a moving average of units per
- * compute millisecond per kind and asks for tasks of about `taskMs`.
+ * plus one level per `agingMs` waited since the job was last served, or since
+ * submission); among jobs of one level, the one with the fewest tasks out on leases,
+ * then the one served longest ago, so they take turns; then the older. An endless
+ * job never starves another of its level. Task size comes from measurement: the
+ * master keeps a moving average of units per compute millisecond per kind and asks
+ * for tasks of about `taskMs`.
+ *
+ * **Bounds.** At most `maxOpenJobs` open jobs (`submit` throws `"limit"` past it);
+ * `forget` keeps the newest `keepEndedJobs` ended jobs and `keepGoneNodes` gone
+ * nodes in memory.
  *
  * **Cost.** Every mutation is written as `$s = f($s, ...); return $s;`, never
  * `return f($s, ...)`, and no other argument of such a call reads `$s` (compute it
  * into a local first): either would copy the whole state.
  *
- * Errors: `"state"` for an unknown id or a transition that is not allowed. A kind
+ * Errors: `"state"` for an unknown id, a transition that is not allowed or a value
+ * out of range; `"limit"` for a submit past `maxOpenJobs`. A kind
  * that throws while planning, merging or finishing fails its job instead of the
  * master; `"cancelled"` is passed on.
  * @module state
@@ -80,6 +88,32 @@ export def const MIN_PRIORITY as int init -100;
  * The highest job priority.
  */
 export def const MAX_PRIORITY as int init 100;
+
+/**
+ * The longest node name, in characters.
+ */
+export def const MAX_NODE_NAME as int init 255;
+
+/**
+ * The most units one task's result may report.
+ */
+export def const MAX_UNITS as int init 1_000_000_000_000;
+
+/**
+ * The most compute milliseconds one task's result may report (30 days).
+ */
+export def const MAX_COMPUTE_MS as int init 2_592_000_000;
+
+/**
+ * How far a leaseholder's reported compute time may exceed the lease's age (clocks
+ * of two machines), in milliseconds.
+ */
+export def const CLOCK_SLACK_MS as int init 1000;
+
+/**
+ * The cap on the running totals in `KindStats`; a sum stops there.
+ */
+export def const STAT_CAP as int init 1_000_000_000_000_000_000;
 
 /**
  * Where a job is in its life.
@@ -125,6 +159,9 @@ export def enum NodeStatus {
  * @field windowPerSlot {int} queued tasks per active slot serving the kind
  * @field taskMs {int} target compute milliseconds per task
  * @field idleRetryMs {int} how long a slot with nothing to do waits before asking again
+ * @field maxOpenJobs {int} the most jobs open at once; a submit past it throws "limit"
+ * @field keepEndedJobs {int} ended jobs `forget` keeps in memory, the newest
+ * @field keepGoneNodes {int} gone nodes `forget` keeps in memory, the newest
  */
 export def struct Limits {
     heartbeatMs as int,
@@ -135,7 +172,10 @@ export def struct Limits {
     minWindow as int,
     windowPerSlot as int,
     taskMs as int,
-    idleRetryMs as int
+    idleRetryMs as int,
+    maxOpenJobs as int,
+    keepEndedJobs as int,
+    keepGoneNodes as int
 };
 
 /**
@@ -198,7 +238,7 @@ export def struct Job {
  * @field slot {int} the leaseholder's slot
  * @field leasedMs {int} when the current lease began
  * @field deadlineMs {int} when the current lease runs out
- * @field enqueuedMs {int} when it was first queued; aging counts from here
+ * @field enqueuedMs {int} when it was first queued
  */
 export def struct Task {
     id as string,
@@ -302,9 +342,10 @@ export def struct Counts {
  * @field retries {int} tasks put back in a queue after a lease ended without a result
  * @field closedTasks {int} closed tasks still in `tasks`; past half of it, they are
  *     removed in one pass
- * @field order {map of string to list of string} each kind's open jobs in serving
- *     order (priority, aged from submission, then submission), kept as jobs come and
- *     go; the order planning walks
+ * @field order {map of string to list of string} each kind's open jobs by priority,
+ *     then submission, kept as jobs come and go; the order planning walks
+ * @field slotLeases {map of string to string} the task each slot holds, by
+ *     "node:slot"; "" for a free slot
  */
 export def struct State {
     limits as Limits,
@@ -320,7 +361,8 @@ export def struct State {
     stats as map of string to KindStats,
     retries as int,
     closedTasks as int,
-    order as map of string to list of string
+    order as map of string to list of string,
+    slotLeases as map of string to string
 };
 
 # --- construction ---------------------------------------------------------------
@@ -329,7 +371,7 @@ export def struct State {
  * The default tunables.
  * @return {Limits} heartbeat 2 s, lease 10 s, node timeout 10 s, 3 attempts, one
  *     priority level per ten minutes of waiting, window 2 per slot (at least 2), 2 s
- *     tasks
+ *     tasks, 1000 open jobs, 1000 ended jobs and 100 gone nodes kept
  */
 export func defaults() {
     return Limits{
@@ -341,7 +383,10 @@ export func defaults() {
         minWindow: 2,
         windowPerSlot: 2,
         taskMs: 2000,
-        idleRetryMs: 500
+        idleRetryMs: 500,
+        maxOpenJobs: 1000,
+        keepEndedJobs: 1000,
+        keepGoneNodes: 100
     };
 }
 
@@ -356,9 +401,10 @@ export func create(limits as Limits, kinds as map of string to kind.Kind) {
     if ($limits.heartbeatMs < 1 or $limits.leaseMs <= $limits.heartbeatMs or
         $limits.nodeTimeoutMs <= $limits.heartbeatMs or $limits.maxAttempts < 1 or
         $limits.agingMs < 0 or $limits.minWindow < 1 or $limits.windowPerSlot < 1 or
-        $limits.taskMs < 1 or $limits.idleRetryMs < 1) {
+        $limits.taskMs < 1 or $limits.idleRetryMs < 1 or $limits.maxOpenJobs < 1 or
+        $limits.keepEndedJobs < 0 or $limits.keepGoneNodes < 0) {
         fail("limits out of range: leases and node timeouts must outlast a heartbeat, " +
-            "the rest be positive");
+            "the kept counts be 0 or more, the rest be positive");
     }
     def s as State init State{
         limits: $limits,
@@ -374,7 +420,8 @@ export func create(limits as Limits, kinds as map of string to kind.Kind) {
         stats: {},
         retries: 0,
         closedTasks: 0,
-        order: {}
+        order: {},
+        slotLeases: {}
     };
     for (def name in $kinds) {
         $s.order[$name] = [];
@@ -502,7 +549,7 @@ export func servable(s as State, refs as list of string) {
 /**
  * The task a node should get next, or "" when there is none for it. Among the open
  * jobs of the kinds it serves that have tasks queued: the highest priority level
- * (priority, plus one per `agingMs` waited since submission), then, within a level,
+ * (`level`), then, within a level,
  * the job with the fewest tasks out on leases, then the one served longest ago, so
  * jobs of equal priority share the slots in turn; then the older job. Within a job,
  * tasks go in planning order. Only an active node gets work.
@@ -536,8 +583,10 @@ export func pick(s as State, nodeId as string, now as int) {
 }
 
 /**
- * A job's priority level at a time: its priority, plus one per `agingMs` it has
- * waited since submission when aging is on.
+ * A job's priority level at a time: its priority, plus, when aging is on, one per
+ * `agingMs` it has waited since a task of it was last leased (since submission
+ * before that). Serving a job resets its waiting, so a job served all along keeps
+ * its priority and one left waiting climbs past it.
  * @param s {State} the state
  * @param jobId {string} the job
  * @param now {int} the time, ms
@@ -546,7 +595,8 @@ export func pick(s as State, nodeId as string, now as int) {
 export func level(s as State, jobId as string, now as int) {
     def p as int init $s.jobs[$jobId].priority;
     if ($s.limits.agingMs > 0) {
-        $p = $p + math.max(0, $now - $s.jobs[$jobId].submittedMs) // $s.limits.agingMs;
+        def since as int init math.max($s.jobs[$jobId].submittedMs, $s.jobs[$jobId].lastLeasedMs);
+        $p = $p + math.max(0, $now - $since) // $s.limits.agingMs;
     }
     return $p;
 }
@@ -600,6 +650,71 @@ export func accepts(s as State, taskId as string) {
 }
 
 /**
+ * Why `complete` would refuse this result, or "" when it would take it: units
+ * outside 0..`MAX_UNITS`, compute time outside 0..`MAX_COMPUTE_MS`, or, from the
+ * leaseholder, compute time longer than the lease has existed (plus
+ * `CLOCK_SLACK_MS`). The query to ask before `complete`.
+ * @param s {State} the state
+ * @param taskId {string} the task
+ * @param nodeId {string} the reporting node
+ * @param units {int} work units reported
+ * @param computeMs {int} worker milliseconds reported
+ * @param now {int} the time, ms
+ * @return {string} the reason, or ""
+ */
+export func resultError(
+    s as State,
+    taskId as string,
+    nodeId as string,
+    units as int,
+    computeMs as int,
+    now as int) {
+    if ($units < 0 or $units > MAX_UNITS) {
+        return "units {$units} out of range 0..{MAX_UNITS}";
+    }
+    if ($computeMs < 0 or $computeMs > MAX_COMPUTE_MS) {
+        return "compute time {$computeMs} ms out of range 0..{MAX_COMPUTE_MS}";
+    }
+    if (isOpenTask($s, $taskId)) {
+        def t as Task init $s.tasks[$taskId];
+        if ($t.status == TaskStatus.Leased and $t.nodeId == $nodeId and
+            $computeMs > $now - $t.leasedMs + CLOCK_SLACK_MS) {
+            def age as int init $now - $t.leasedMs;
+            return "compute time {$computeMs} ms is longer than the lease ({$age} ms)";
+        }
+    }
+    return "";
+}
+
+/**
+ * How many jobs are open (queued or running).
+ * @param s {State} the state
+ * @return {int} the count
+ */
+export func openJobCount(s as State) {
+    def n as int init 0;
+    for (def name in $s.order) {
+        $n = $n + len($s.order[$name]);
+    }
+    return $n;
+}
+
+/**
+ * The task a node's slot holds, or "" when it holds none.
+ * @param s {State} the state
+ * @param nodeId {string} the node
+ * @param slot {int} the slot
+ * @return {string} a task id, or ""
+ */
+export func slotTask(s as State, nodeId as string, slot as int) {
+    def key as string init slotKey($nodeId, $slot);
+    if (not maps.has($s.slotLeases, $key)) {
+        return "";
+    }
+    return $s.slotLeases[$key];
+}
+
+/**
  * Output text a job produced that is not yet written out.
  * @param s {State} the state
  * @param jobId {string} the job
@@ -622,9 +737,11 @@ export func unitBudget(s as State, kindName as string) {
     if ($st.tasks == 0 or $st.unitsPerMs <= 0.0) {
         return 0;
     }
-    def budget as int init math.max(
-        1,
-        math.round($st.unitsPerMs * convert.toFloat($s.limits.taskMs)));
+    # Capped before rounding: a float past the int range cannot be rounded to one.
+    def want as float init math.min(
+        $st.unitsPerMs * convert.toFloat($s.limits.taskMs),
+        convert.toFloat(MAX_UNITS));
+    def budget as int init math.max(1, math.round($want));
     # Never far beyond what was measured: an estimate from small tasks can be badly
     # off for big ones (a kind whose units do not track its cost), and one task too
     # big ties up a slot for that long. Sizes grow GROWTH times per round of tasks.
@@ -725,8 +842,9 @@ export func counts(s as State) {
  * @param spec {json.Value} the job's input
  * @param now {int} the time, ms
  * @return {State} the updated state
- * @throws {Error} kind "state" for an unknown kind or a priority out of range; whatever
- *     the kind's `begin` throws for a bad spec
+ * @throws {Error} kind "state" for an unknown kind or a priority out of range; kind
+ *     "limit" when `maxOpenJobs` jobs are open; whatever the kind's `begin` throws for
+ *     a bad spec
  */
 export func submit(
     s as State,
@@ -738,6 +856,12 @@ export func submit(
         fail("unknown kind " + $kindName);
     }
     checkPriority($priority);
+    if (openJobCount($s) >= $s.limits.maxOpenJobs) {
+        throw Error{
+            kind: "limit",
+            message: "state: {$s.limits.maxOpenJobs} jobs are open, the most this master takes"
+        };
+    }
     def b as kind.Begun init kind.begin($s.kinds[$kindName], $spec);
     def id as string init nextJobId($s);
     $s.nextJob = $s.nextJob + 1;
@@ -852,42 +976,64 @@ export func markWritten(s as State, jobId as string, written as int) {
  * @return {State} the updated state
  */
 export func clear(s as State) {
-    def keptJobs as list of string;
     def endedJobs as list of string;
     for (def id in $s.jobOrder) {
-        if (isOpen($s.jobs[$id])) {
-            $keptJobs[] = $id;
-        } else {
+        if (not isOpen($s.jobs[$id])) {
             $endedJobs[] = $id;
         }
     }
-    $s.jobs = maps.without($s.jobs, $endedJobs);
-    $s.jobOrder = $keptJobs;
-    def keptNodes as list of string;
     def goneNodes as list of string;
     for (def id in $s.nodeOrder) {
         if ($s.nodes[$id].status == NodeStatus.Gone) {
             $goneNodes[] = $id;
-        } else {
-            $keptNodes[] = $id;
         }
     }
-    $s.nodes = maps.without($s.nodes, $goneNodes);
-    $s.nodeOrder = $keptNodes;
-    # Closed tasks of the ended jobs go too: nothing may point at a forgotten job.
-    def stale as list of string;
-    for (def id in $s.tasks) {
-        if (not maps.has($s.jobs, $s.tasks[$id].jobId)) {
-            $stale[] = $id;
+    $s = dropRecords($s, $endedJobs, $goneNodes);
+    return $s;
+}
+
+/**
+ * Keep memory bounded: forget the oldest ended jobs past `keepEndedJobs` and the
+ * oldest gone nodes past `keepGoneNodes`, as `clear` does. A job whose output is not
+ * written yet (`outbox`) is kept: call after `store.flush`. Costs O(jobs + nodes)
+ * only when there is something to forget.
+ * @param s {State} the state
+ * @return {State} the updated state
+ */
+export func forget(s as State) {
+    def endedJobs as list of string;
+    def excess as int init len($s.jobOrder) - openJobCount($s) - $s.limits.keepEndedJobs;
+    if ($excess > 0) {
+        for (def id in $s.jobOrder) {
+            if (len($endedJobs) == $excess) {
+                break;
+            }
+            if (not isOpen($s.jobs[$id]) and $s.jobs[$id].outbox == "") {
+                $endedJobs[] = $id;
+            }
         }
     }
-    $s.tasks = maps.without($s.tasks, $stale);
-    $s.closedTasks = 0;
-    for (def id in $s.tasks) {
-        if ($s.tasks[$id].status == TaskStatus.Closed) {
-            $s.closedTasks = $s.closedTasks + 1;
+    def goneNodes as list of string;
+    if (len($s.nodeOrder) > $s.limits.keepGoneNodes) {
+        def gone as int init 0;
+        for (def id in $s.nodeOrder) {
+            if ($s.nodes[$id].status == NodeStatus.Gone) {
+                $gone = $gone + 1;
+            }
+        }
+        for (def id in $s.nodeOrder) {
+            if (len($goneNodes) >= $gone - $s.limits.keepGoneNodes) {
+                break;
+            }
+            if ($s.nodes[$id].status == NodeStatus.Gone) {
+                $goneNodes[] = $id;
+            }
         }
     }
+    if (len($endedJobs) == 0 and len($goneNodes) == 0) {
+        return $s;
+    }
+    $s = dropRecords($s, $endedJobs, $goneNodes);
     return $s;
 }
 
@@ -902,11 +1048,15 @@ export func clear(s as State) {
  * @param slots {int} tasks it runs at once, at least 1
  * @param now {int} the time, ms
  * @return {State} the updated state
- * @throws {Error} kind "state" for fewer than one slot
+ * @throws {Error} kind "state" for fewer than one slot, or a name empty or longer than
+ *     `MAX_NODE_NAME`
  */
 export func register(s as State, name as string, refs as list of string, slots as int, now as int) {
     if ($slots < 1) {
         fail("a node needs at least one slot");
+    }
+    if (len($name) < 1 or len($name) > MAX_NODE_NAME) {
+        fail("a node name must be 1..{MAX_NODE_NAME} characters");
     }
     def id as string init nextNodeId($s);
     $s.nextNode = $s.nextNode + 1;
@@ -939,10 +1089,8 @@ export func heartbeat(s as State, nodeId as string, now as int) {
         fail("node " + $nodeId + " is gone");
     }
     $s.nodes[$nodeId].lastSeenMs = $now;
-    for (def id in $s.tasks) {
-        if ($s.tasks[$id].status == TaskStatus.Leased and $s.tasks[$id].nodeId == $nodeId) {
-            $s.tasks[$id].deadlineMs = $now + $s.limits.leaseMs;
-        }
+    for (def id in heldTasks($s, $nodeId)) {
+        $s.tasks[$id].deadlineMs = $now + $s.limits.leaseMs;
     }
     return $s;
 }
@@ -1009,23 +1157,36 @@ export func controlError(s as State, nodeId as string, action as string) {
 # --- leases and results ---------------------------------------------------------
 
 /**
- * Lease a queued task (from `pick`) to a node's slot.
+ * Lease a queued task (from `pick`) to a free slot of a node (`slotTask` is "").
  * @param s {State} the state
  * @param taskId {string} the task
  * @param nodeId {string} the node
- * @param slot {int} the node's slot
+ * @param slot {int} the node's slot, 0 .. slots - 1
  * @param now {int} the time, ms
  * @return {State} the updated state
- * @throws {Error} kind "state" when the task is not queued or the node is not active
+ * @throws {Error} kind "state" when the task is not queued, the node is not active,
+ *     or the slot does not exist or holds a task already
  */
 export func grant(s as State, taskId as string, nodeId as string, slot as int, now as int) {
     def t as Task init openTask($s, $taskId);
     if ($t.status != TaskStatus.Queued) {
         fail("task " + $taskId + " is not queued");
     }
-    if (node($s, $nodeId).status != NodeStatus.Active) {
+    def n as Node init node($s, $nodeId);
+    if ($n.status != NodeStatus.Active) {
         fail("node " + $nodeId + " is not active");
     }
+    if ($slot < 0 or $slot >= $n.slots) {
+        fail("node {$nodeId} has no slot {$slot}");
+    }
+    def held as string init slotTask($s, $nodeId, $slot);
+    if ($held != "") {
+        fail("slot {$slot} of node {$nodeId} holds task {$held}");
+    }
+    if ($n.leased >= $n.slots) {
+        fail("node {$nodeId} holds a task in every slot");
+    }
+    $s.slotLeases[slotKey($nodeId, $slot)] = $taskId;
     $s = unqueue($s, $t.jobId, $taskId);
     $s.tasks[$taskId].status = TaskStatus.Leased;
     $s.tasks[$taskId].attempts = $t.attempts + 1;
@@ -1047,6 +1208,7 @@ export func grant(s as State, taskId as string, nodeId as string, slot as int, n
 /**
  * Use a task's result: merge it into the job, drop the task, update measurements,
  * and finish the job when it was the last. Ignored unless `accepts` says yes.
+ * Measurements take the compute time up to the lease's age.
  * @param s {State} the state
  * @param taskId {string} the task
  * @param nodeId {string} the reporting node
@@ -1055,6 +1217,7 @@ export func grant(s as State, taskId as string, nodeId as string, slot as int, n
  * @param computeMs {int} worker milliseconds spent
  * @param now {int} the time, ms
  * @return {State} the updated state
+ * @throws {Error} kind "state" for units or a compute time `resultError` refuses
  */
 export func complete(
     s as State,
@@ -1064,20 +1227,25 @@ export func complete(
     units as int,
     computeMs as int,
     now as int) {
+    def problem as string init resultError($s, $taskId, $nodeId, $units, $computeMs, $now);
+    if ($problem != "") {
+        fail($problem);
+    }
     if (not accepts($s, $taskId)) {
         return $s;
     }
     def t as Task init $s.tasks[$taskId];
     def kindName as string init $s.jobs[$t.jobId].kind;
     if ($t.status == TaskStatus.Leased and $t.nodeId == $nodeId) {
-        $s = measure($s, $kindName, $units, $computeMs, $now - $t.leasedMs - $computeMs);
+        def age as int init math.max(0, $now - $t.leasedMs);
+        def used as int init math.min($computeMs, $age);
+        $s = measure($s, $kindName, $units, $used, $age - $used);
     }
     $s = closeTask($s, $taskId);
     if (maps.has($s.nodes, $nodeId)) {
         $s.nodes[$nodeId].done = $s.nodes[$nodeId].done + 1;
     }
     def m as kind.Merged;
-    def problem as string init "";
     try {
         $m = kind.merge($s.kinds[$kindName], $s.jobs[$t.jobId].acc, $t.index, $result);
     } catch (e) {
@@ -1140,17 +1308,9 @@ export func reportFailure(
  * @return {State} the updated state
  */
 export func slotLost(s as State, nodeId as string, slot as int, now as int) {
-    def held as list of string;
-    for (def id in $s.tasks) {
-        def t as Task init $s.tasks[$id];
-        if ($t.status == TaskStatus.Leased and $t.nodeId == $nodeId and $t.slot == $slot) {
-            $held[] = $id;
-        }
-    }
-    for (def id in $held) {
-        if (isOpenTask($s, $id)) {
-            $s = retry($s, $id, "slot connection lost", $now);
-        }
+    def id as string init slotTask($s, $nodeId, $slot);
+    if ($id != "") {
+        $s = retry($s, $id, "slot connection lost", $now);
     }
     return $s;
 }
@@ -1178,6 +1338,34 @@ export func expire(s as State, now as int) {
     for (def id in $late) {
         if (isOpenTask($s, $id)) {
             $s = retry($s, $id, "lease expired", $now);
+        }
+    }
+    return $s;
+}
+
+/**
+ * The master was busy for `ms` without reading its events: that time does not count
+ * as silence. Every live node's last sign of life moves forward by `ms` (not past
+ * `now`), and every lease's deadline by `ms`. Call before `expire` with the time
+ * spent busy since the last call.
+ * @param s {State} the state
+ * @param ms {int} milliseconds spent busy
+ * @param now {int} the time, ms
+ * @return {State} the updated state
+ */
+export func excuse(s as State, ms as int, now as int) {
+    if ($ms <= 0) {
+        return $s;
+    }
+    for (def id in $s.nodeOrder) {
+        if ($s.nodes[$id].status != NodeStatus.Gone) {
+            $s.nodes[$id].lastSeenMs = math.min($s.nodes[$id].lastSeenMs + $ms, $now);
+        }
+    }
+    for (def key in $s.slotLeases) {
+        def id as string init $s.slotLeases[$key];
+        if ($id != "") {
+            $s.tasks[$id].deadlineMs = $s.tasks[$id].deadlineMs + $ms;
         }
     }
     return $s;
@@ -1358,7 +1546,7 @@ func readNode(doc as json.Value, p as string) {
 }
 
 func readStats(doc as json.Value, p as string) {
-    return KindStats{
+    def st as KindStats init KindStats{
         tasks: field.getInt($doc, $p + "/tasks", "state"),
         units: field.getInt($doc, $p + "/units", "state"),
         computeMs: field.getInt($doc, $p + "/computeMs", "state"),
@@ -1366,6 +1554,17 @@ func readStats(doc as json.Value, p as string) {
         unitsPerMs: field.getFloat($doc, $p + "/unitsPerMs", "state"),
         largest: optionalInt($doc, $p + "/largest")
     };
+    if (not inStatRange($st.tasks) or not inStatRange($st.units) or
+        not inStatRange($st.computeMs) or not inStatRange($st.overheadMs) or
+        $st.largest < 0 or $st.largest > MAX_UNITS or $st.unitsPerMs < 0.0 or
+        $st.unitsPerMs > convert.toFloat(MAX_UNITS)) {
+        fail("measurements at " + $p + " out of range");
+    }
+    return $st;
+}
+
+func inStatRange(n as int) {
+    return $n >= 0 and $n <= STAT_CAP;
 }
 
 # A field added after the snapshot format was fixed: absent in older snapshots.
@@ -1476,9 +1675,9 @@ func refillKind(s as State, kindName as string, now as int) {
     return $s;
 }
 
-# Put an open job into its kind's serving order. The order depends on priority,
-# submission time and sequence only, so it changes when a job arrives, leaves, or
-# changes priority, never as time passes.
+# Put an open job into its kind's planning order: priority, then submission. It
+# changes when a job arrives, leaves, or changes priority, never as time passes;
+# `pick` ranks the jobs itself, aging included.
 func enterOrder(s as State, kindName as string, jobId as string) {
     def mine as queue.Entry init jobEntry($s, $jobId);
     def out as list of string;
@@ -1518,7 +1717,87 @@ func leaveOrder(s as State, jobId as string) {
 
 func jobEntry(s as State, jobId as string) {
     def j as Job init $s.jobs[$jobId];
-    return queue.entry($jobId, $j.priority, $j.seq, 0, $j.submittedMs, $s.limits.agingMs);
+    return queue.entry($jobId, $j.priority, $j.seq, 0, 0, 0);
+}
+
+func slotKey(nodeId as string, slot as int) {
+    return "{$nodeId}:{$slot}";
+}
+
+# The tasks a node holds, one per busy slot: O(slots), not O(tasks).
+func heldTasks(s as State, nodeId as string) {
+    def out as list of string;
+    for (def i in 0..$s.nodes[$nodeId].slots) {
+        def id as string init slotTask($s, $nodeId, $i);
+        if ($id != "") {
+            $out[] = $id;
+        }
+    }
+    return $out;
+}
+
+# Forget these jobs and nodes, and everything that points at them: closed tasks of
+# the jobs, slot entries of the nodes.
+func dropRecords(s as State, jobIds as list of string, nodeIds as list of string) {
+    if (len($jobIds) > 0) {
+        $s = dropJobs($s, $jobIds);
+    }
+    if (len($nodeIds) > 0) {
+        $s = dropNodes($s, $nodeIds);
+    }
+    return $s;
+}
+
+func dropJobs(s as State, jobIds as list of string) {
+    def dropped as map of string to bool;
+    for (def id in $jobIds) {
+        $dropped[$id] = true;
+    }
+    def kept as list of string;
+    for (def id in $s.jobOrder) {
+        if (not maps.has($dropped, $id)) {
+            $kept[] = $id;
+        }
+    }
+    $s.jobs = maps.without($s.jobs, $jobIds);
+    $s.jobOrder = $kept;
+    def stale as list of string;
+    for (def id in $s.tasks) {
+        if (maps.has($dropped, $s.tasks[$id].jobId)) {
+            $stale[] = $id;
+        }
+    }
+    $s.tasks = maps.without($s.tasks, $stale);
+    $s.closedTasks = 0;
+    for (def id in $s.tasks) {
+        if ($s.tasks[$id].status == TaskStatus.Closed) {
+            $s.closedTasks = $s.closedTasks + 1;
+        }
+    }
+    return $s;
+}
+
+func dropNodes(s as State, nodeIds as list of string) {
+    def dropped as map of string to bool;
+    def keys as list of string;
+    for (def id in $nodeIds) {
+        $dropped[$id] = true;
+        for (def i in 0..$s.nodes[$id].slots) {
+            if (maps.has($s.slotLeases, slotKey($id, $i))) {
+                $keys[] = slotKey($id, $i);
+            }
+        }
+    }
+    def kept as list of string;
+    for (def id in $s.nodeOrder) {
+        if (not maps.has($dropped, $id)) {
+            $kept[] = $id;
+        }
+    }
+    $s.nodes = maps.without($s.nodes, $nodeIds);
+    $s.nodeOrder = $kept;
+    $s.slotLeases = maps.without($s.slotLeases, $keys);
+    return $s;
 }
 
 func isOpenTask(s as State, taskId as string) {
@@ -1677,7 +1956,7 @@ func closeTask(s as State, taskId as string) {
     def t as Task init $s.tasks[$taskId];
     if ($t.status == TaskStatus.Leased) {
         $s.jobs[$t.jobId].leased = $s.jobs[$t.jobId].leased - 1;
-        $s = releaseLease($s, $t.nodeId);
+        $s = releaseLease($s, $taskId);
     } else {
         $s = unqueue($s, $t.jobId, $taskId);
         $s.jobs[$t.jobId].queued = $s.jobs[$t.jobId].queued - 1;
@@ -1686,7 +1965,13 @@ func closeTask(s as State, taskId as string) {
     return $s;
 }
 
-func releaseLease(s as State, nodeId as string) {
+# A leased task leaves its slot (call while the task still names its holder).
+func releaseLease(s as State, taskId as string) {
+    def nodeId as string init $s.tasks[$taskId].nodeId;
+    def key as string init slotKey($nodeId, $s.tasks[$taskId].slot);
+    if (maps.has($s.slotLeases, $key) and $s.slotLeases[$key] == $taskId) {
+        $s.slotLeases[$key] = "";
+    }
     if (maps.has($s.nodes, $nodeId)) {
         $s.nodes[$nodeId].leased = $s.nodes[$nodeId].leased - 1;
         $s = settleDrain($s, $nodeId);
@@ -1706,7 +1991,7 @@ func settleDrain(s as State, nodeId as string) {
 func retry(s as State, taskId as string, reason as string, now as int) {
     def t as Task init $s.tasks[$taskId];
     $s.jobs[$t.jobId].leased = $s.jobs[$t.jobId].leased - 1;
-    $s = releaseLease($s, $t.nodeId);
+    $s = releaseLease($s, $taskId);
     if ($t.attempts >= $s.limits.maxAttempts) {
         $s = markClosed($s, $taskId);
         $s = failJob(
@@ -1730,13 +2015,7 @@ func retry(s as State, taskId as string, reason as string, now as int) {
 
 func nodeGone(s as State, nodeId as string, reason as string, now as int) {
     $s.nodes[$nodeId].status = NodeStatus.Gone;
-    def held as list of string;
-    for (def id in $s.tasks) {
-        if ($s.tasks[$id].status == TaskStatus.Leased and $s.tasks[$id].nodeId == $nodeId) {
-            $held[] = $id;
-        }
-    }
-    for (def id in $held) {
+    for (def id in heldTasks($s, $nodeId)) {
         if (isOpenTask($s, $id)) {
             $s = retry($s, $id, $reason, $now);
         }
@@ -1756,8 +2035,7 @@ func dropTasks(s as State, jobId as string) {
     }
     for (def id in $mine) {
         if ($s.tasks[$id].status == TaskStatus.Leased) {
-            def holder as string init $s.tasks[$id].nodeId;
-            $s = releaseLease($s, $holder);
+            $s = releaseLease($s, $id);
         }
         $s = markClosed($s, $id);
     }
@@ -1801,9 +2079,10 @@ func finishIfDone(s as State, jobId as string, now as int) {
     return $s;
 }
 
-# Fold one leaseholder's result into the kind's measurements. The moving average
-# weighs the newest sample 30 %, so task size follows a change in worker speed within
-# a few tasks without jumping on one outlier.
+# Fold one leaseholder's result into the kind's measurements (units and times range-
+# checked by the caller, all >= 0). The moving average weighs the newest sample 30 %,
+# so task size follows a change in worker speed within a few tasks without jumping on
+# one outlier. The totals stop at STAT_CAP instead of overflowing.
 func measure(s as State, kindName as string, units as int, computeMs as int, overheadMs as int) {
     def st as KindStats init $s.stats[$kindName];
     def sample as float init convert.toFloat($units) / convert.toFloat(math.max(1, $computeMs));
@@ -1812,11 +2091,19 @@ func measure(s as State, kindName as string, units as int, computeMs as int, ove
     } else {
         $st.unitsPerMs = 0.7 * $st.unitsPerMs + 0.3 * $sample;
     }
-    $st.tasks = $st.tasks + 1;
-    $st.units = $st.units + $units;
+    $st.tasks = capped($st.tasks, 1);
+    $st.units = capped($st.units, $units);
     $st.largest = math.max($st.largest, $units);
-    $st.computeMs = $st.computeMs + math.max(0, $computeMs);
-    $st.overheadMs = $st.overheadMs + math.max(0, $overheadMs);
+    $st.computeMs = capped($st.computeMs, $computeMs);
+    $st.overheadMs = capped($st.overheadMs, $overheadMs);
     $s.stats[$kindName] = $st;
     return $s;
+}
+
+# a + b for 0 <= a <= STAT_CAP and 0 <= b, at most STAT_CAP.
+func capped(a as int, b as int) {
+    if ($b >= STAT_CAP - $a) {
+        return STAT_CAP;
+    }
+    return $a + $b;
 }

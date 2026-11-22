@@ -13,8 +13,12 @@ use json;
 use binary;
 use encoding;
 use math;
+use strings;
 
 # --- helpers --------------------------------------------------------------------
+
+def const N1 as string init "00112233445566778899aabbccddeeff";
+def const N2 as string init "ffeeddccbbaa99887766554433221100";
 
 func roundTrip(m as Msg) {
     def f as bytes init frame($m, MAX_FRAME);
@@ -58,17 +62,18 @@ func invalidUtf8() {
 func everyMessage() {
     def payload as json.Value init json.decode('{"lo": 1, "hi": [2, 3], "s": "é"}');
     return [
-        Msg.Challenge{protocol: 1, nonce: "abc"},
+        Msg.Challenge{protocol: 1, nonce: N1},
         Msg.Hello{
             protocol: 1,
             node: "w1",
             kinds: ["pi@1.0.0", "wordcount@1.0.0"],
             slots: 4,
+            nonce: N2,
             proof: ""
         },
-        Msg.Attach{protocol: 1, nodeId: "n1", slot: 2, proof: "ff"},
-        Msg.Client{protocol: 1, proof: ""},
-        Msg.Welcome{nodeId: "n1", queues: ["pi"], heartbeatMs: 2000},
+        Msg.Attach{protocol: 1, nodeId: "n1", slot: 2, nonce: N2, proof: "ff"},
+        Msg.Client{protocol: 1, nonce: N2, proof: ""},
+        Msg.Welcome{nodeId: "n1", queues: ["pi"], heartbeatMs: 2000, proof: "ab"},
         Msg.Refused{reason: "bad proof"},
         Msg.Heartbeat,
         Msg.Control{action: "drain"},
@@ -156,6 +161,60 @@ func testDecodeRefusesMalformedInput() {
         "proto");
     testing.assertThrowsArgs("decodeText", ['{"Nope": {}}'], "proto");
     testing.assertThrowsArgs("decodeText", ['{"Ack": true}'], "proto");
+    # Names that are no JSON pointer token, and the bare-only Heartbeat as an object.
+    testing.assertThrowsArgs("decodeText", ['{"a/b": {}}'], "proto");
+    testing.assertThrowsArgs("decodeText", ['{"a~b": {}}'], "proto");
+    testing.assertThrowsArgs("decodeText", ['{"": {}}'], "proto");
+    testing.assertThrowsArgs("decodeText", ['{"Heartbeat": {}}'], "proto");
+}
+
+func testDecodeRefusesIntegersPastInt64() {
+    testing.assertThrowsArgs(
+        "decodeText",
+        ['{"Idle": {"retryMs": 99999999999999999999}}'],
+        "proto");
+    testing.assertThrowsArgs(
+        "decodeText",
+        [
+            '{"Task": {"taskId": "a", "jobId": "j", "kind": "k", "index": -99999999999999999999, ' +
+                '"payload": null}}'
+        ],
+        "proto");
+}
+
+func testDecodeBoundsTheWaitsAMasterAsksFor() {
+    testing.assertThrowsArgs("decodeText", ['{"Idle": {"retryMs": 0}}'], "proto");
+    testing.assertThrowsArgs("decodeText", ['{"Idle": {"retryMs": -5}}'], "proto");
+    testing.assertThrowsArgs(
+        "decodeText",
+        ['{"Idle": {"retryMs": ' + "{MAX_WAIT_MS + 1}" + '}}'],
+        "proto");
+    testing.assertEqual(
+        decodeText('{"Idle": {"retryMs": ' + "{MAX_WAIT_MS}" + '}}'),
+        Msg.Idle{retryMs: MAX_WAIT_MS});
+    testing.assertThrowsArgs(
+        "decodeText",
+        ['{"Welcome": {"nodeId": "", "queues": [], "heartbeatMs": -1, "proof": ""}}'],
+        "proto");
+}
+
+func testDecodeChecksNonces() {
+    testing.assertThrowsArgs(
+        "decodeText",
+        ['{"Challenge": {"protocol": 2, "nonce": "00"}}'],
+        "proto");
+    testing.assertThrowsArgs(
+        "decodeText",
+        ['{"Challenge": {"protocol": 2, "nonce": "' + strings.upper(N1) + '"}}'],
+        "proto");
+    testing.assertThrowsArgs(
+        "decodeText",
+        ['{"Client": {"protocol": 2, "nonce": "' + N1 + 'x", "proof": ""}}'],
+        "proto");
+    testing.assertThrowsArgs("decodeText", ['{"Client": {"protocol": 2, "proof": ""}}'], "proto");
+    testing.assertEqual(
+        decodeText('{"Client": {"protocol": 2, "nonce": "' + N1 + '", "proof": ""}}'),
+        Msg.Client{protocol: 2, nonce: N1, proof: ""});
 }
 
 func testDecodeRefusesMissingOrMistypedFields() {
@@ -190,28 +249,70 @@ func testPayloadMayBeAnyJson() {
 # --- proof ----------------------------------------------------------------------
 
 func testProofIsEmptyWithoutSecret() {
-    testing.assertEqual(proof("", "nonce"), "");
-    testing.assertTrue(checkProof("", "nonce", "anything"));
+    testing.assertEqual(proof("", ROLE_HELLO, N1, N2), "");
+    testing.assertEqual(masterProof("", ROLE_HELLO, N1, N2), "");
+    testing.assertTrue(checkProof("", ROLE_HELLO, N1, N2, "anything"));
+    testing.assertTrue(checkMasterProof("", ROLE_HELLO, N1, N2, ""));
 }
 
 func testProofIsHmacSha256Hex() {
-    # RFC 4231 test case 2: key "Jefe", data "what do ya want for nothing?".
+    # Known answers, computed with Python's hmac: key "Jefe", data
+    # "hello|N1|N2" and "master|hello|N1|N2".
     testing.assertEqual(
-        proof("Jefe", "what do ya want for nothing?"),
-        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        proof("Jefe", ROLE_HELLO, N1, N2),
+        "992cea07d3e9480e7c84fb19424eb2071bb83f3930cc1fcf78e997c036f2387d");
+    testing.assertEqual(
+        masterProof("Jefe", ROLE_HELLO, N1, N2),
+        "b3dfb38f6d8cb05a58f065c0f71c74aea436277239a80994b7fcb6d591467615");
 }
 
 func testCheckProof() {
     def n as string init nonce();
-    testing.assertEqual(len($n), 32);
-    testing.assertTrue(checkProof("s3cret", $n, proof("s3cret", $n)));
-    testing.assertFalse(checkProof("s3cret", $n, proof("other", $n)));
-    testing.assertFalse(checkProof("s3cret", $n, proof("s3cret", nonce())));
-    testing.assertFalse(checkProof("s3cret", $n, ""));
+    def p as string init nonce();
+    testing.assertEqual(len($n), 2 * NONCE_BYTES);
+    testing.assertTrue(isNonce($n));
+    def good as string init proof("s3cret", ROLE_CLIENT, $n, $p);
+    testing.assertTrue(checkProof("s3cret", ROLE_CLIENT, $n, $p, $good));
+    testing.assertFalse(checkProof(
+        "s3cret",
+        ROLE_CLIENT,
+        $n,
+        $p,
+        proof("other", ROLE_CLIENT, $n, $p)));
+    testing.assertFalse(checkProof(
+        "s3cret",
+        ROLE_CLIENT,
+        $n,
+        $p,
+        proof("s3cret", ROLE_CLIENT, nonce(), $p)));
+    testing.assertFalse(checkProof(
+        "s3cret",
+        ROLE_CLIENT,
+        $n,
+        $p,
+        proof("s3cret", ROLE_CLIENT, $n, nonce())));
+    testing.assertFalse(checkProof("s3cret", ROLE_CLIENT, $n, $p, ""));
+}
+
+func testProofsAreBoundToTheRole() {
+    def n as string init nonce();
+    def p as string init nonce();
+    # A worker's Hello proof is no Client proof (the relay attack), and no peer proof
+    # passes as the master's.
+    def hello as string init proof("s3cret", ROLE_HELLO, $n, $p);
+    testing.assertFalse(checkProof("s3cret", ROLE_CLIENT, $n, $p, $hello));
+    testing.assertFalse(checkProof("s3cret", ROLE_ATTACH, $n, $p, $hello));
+    testing.assertFalse(checkMasterProof("s3cret", ROLE_HELLO, $n, $p, $hello));
+    def master as string init masterProof("s3cret", ROLE_HELLO, $n, $p);
+    testing.assertTrue(checkMasterProof("s3cret", ROLE_HELLO, $n, $p, $master));
+    testing.assertFalse(checkMasterProof("s3cret", ROLE_CLIENT, $n, $p, $master));
+    testing.assertFalse(checkMasterProof("s3cret", ROLE_HELLO, $n, $p, ""));
 }
 
 func testNoncesDiffer() {
     testing.assertNotEqual(nonce(), nonce());
+    testing.assertFalse(isNonce(""));
+    testing.assertFalse(isNonce(strings.replicate("g", 2 * NONCE_BYTES)));
 }
 
 func testIsAction() {

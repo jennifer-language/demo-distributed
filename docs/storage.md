@@ -15,6 +15,7 @@ The master keeps its state in memory and records it in a **store**
 <data>/jobs/<id>/input/       files uploaded with the job (submit -f)
 <data>/jobs/<id>/output.txt   output text the job's merges emitted, in order
 <data>/jobs/<id>/result.json  the job's result, once finished
+<data>/stale/<ms>/<id>/       job directories no job owned at a restart
 ```
 
 The **snapshot** is one JSON document (`state.snapshot`):
@@ -22,13 +23,20 @@ The **snapshot** is one JSON document (`state.snapshot`):
 ```
 {"format": 1, "savedMs": ..., "state": {
     "format": 1, "nextJob": 7, "nextNode": 3, "retries": 2,
-    "jobs":  [ every job: id, kind, priority, spec, status, cursor, counters,
+    "jobs":  [ the jobs in memory: id, kind, priority, spec, status, cursor, counters,
                acc (the kind's accumulator), outputBytes, result, error, times ],
     "tasks": [ the open tasks: id, job, index, payload, status, attempts, ... ],
-    "nodes": [ the nodes, for the record ],
+    "nodes": [ the nodes in memory, for the record ],
     "stats": { per kind: tasks, units, compute and overhead ms, units per ms, largest }
 }}
 ```
+
+The jobs in memory are the open ones and the newest 1000 ended ones; the nodes, the
+live ones and the newest 100 gone ones. An older ended job is forgotten after a
+`flush` has written its output and result: its files stay under `jobs/`, the
+snapshot no longer lists it. A snapshot whose measurements are out of range (negative,
+or past the caps in [architecture.md](architecture.md#limits)) is refused as
+malformed (`"state"`).
 
 Large data stays out of it: inputs, outputs and results are files. The snapshot
 holds each job's accumulator, though, so a kind with a large one (`wordcount`: its
@@ -42,13 +50,16 @@ once more when it stops; always in this order:
 
 ```jennifer
 $s = store.flush($b, $s);                         # pending output and results to the files
+$s = state.forget($s);                            # ended jobs past what is kept
 $b = store.save($b, state.snapshot($s), $now);    # then the snapshot
 ```
 
 `flush` appends each job's pending output (what its merges emitted since the last
-flush) to `output.txt` and records the bytes written in the job (`outputBytes`); it
-writes `result.json` for jobs that finished. `save` replaces `state.json` atomically
-(written beside it, then renamed).
+flush) to `output.txt`, fsyncs it, and records the bytes written in the job
+(`outputBytes`); it writes `result.json` for jobs that finished (beside it, fsynced,
+then renamed). `save` replaces `state.json` the same way (flatdb). So the files are on
+disk before the snapshot that counts them. The directory entries are not fsynced:
+the `fs` library has no handle on a directory.
 
 `flatdb` also refuses to save over a `state.json` that changed since it was read, so
 a second master started on the same data directory stops at its first save instead
@@ -61,7 +72,15 @@ of overwriting the first one's records.
 - tasks that were leased go back to their queues (the lease counts as an attempt);
 - nodes are kept for the record but gone; workers register again, under new ids;
 - an open job of a kind this build does not have fails, saying so;
-- each job's `output.txt` is cut back to the `outputBytes` the snapshot recorded.
+- each job's `output.txt` is cut back to the `outputBytes` the snapshot recorded;
+- a job whose `output.txt` is shorter than recorded (the disk lost written data)
+  fails with `output lost: ...` if it was open, and keeps its status if it had ended;
+  the master starts either way;
+- job directories whose id the state has not issued yet are moved to
+  `stale/<ms>/<id>`: what a submission lost in a crash left (its uploads), or an
+  earlier life's jobs when `state.json` was removed and ids start again at `j1`. A
+  new job never appends to old output or finds an old `result.json`. Nothing is
+  deleted; remove `stale/` by hand.
 
 The last point is what keeps output exact. A crash between `flush` and `save` leaves
 output in the file that the snapshot does not know about; the tasks that produced it

@@ -18,14 +18,25 @@
  *
  * **Stopping.** The first INT or TERM drains: the worker asks the master for no new
  * tasks, finishes the ones it holds, and exits once the master has let it go. A
- * second one leaves at once (the master puts its tasks back in the queues). USR2
- * toggles pause. The master can send the same commands; they arrive as the answer
- * to a heartbeat.
+ * second one leaves at once (the master puts its tasks back in the queues), also
+ * while the worker waits for a master that does not answer. USR2 toggles pause.
+ * The master can send the same commands; they arrive as the answer to a heartbeat.
  *
- * **Losing the master.** A broken control connection ends the session: the slots
- * stop and the worker finds the master again and registers anew (a restarted
- * master gives it a new node id). A master that refuses the worker (wrong token or
- * protocol, none of its kinds served) ends it with status 1.
+ * **Losing the master.** A broken control connection, or an answer missing for
+ * `proto.ANSWER_MS`, ends the session: the slots stop and the worker finds the
+ * master again and registers anew (a restarted master gives it a new node id). A
+ * master that refuses the worker (wrong token or protocol, none of its kinds
+ * served) ends it with status 1.
+ *
+ * **Which master.** With a token, the worker sends nothing past its opening to a
+ * master that has not proved the token in `Welcome`. One found by discovery that
+ * fails is skipped (the next answer, or discovery again after a growing pause);
+ * one given with `--master` ends the worker with status 1.
+ *
+ * **Which tasks.** Only the kinds the master confirmed in `Welcome.queues` and this
+ * worker serves are run; a task of any other kind is answered with `Failed`
+ * (`errorKind` "kind"). A result too large for a frame is answered with `Failed`
+ * (`errorKind` "limit").
  *
  * **exec.** The `exec` kind runs programs, and only from the directory given with
  * `--exec-dir` (set for the process as `exec.EXEC_DIR_ENV`); a worker without one
@@ -62,6 +73,18 @@ export def const RETRY_MS as int init 1000;
 
 # A session's outcome when the worker should connect again.
 def const AGAIN as int init -1;
+
+# A session's outcome when the master did not prove the token.
+def const IMPOSTOR as int init -2;
+
+/**
+ * The longest pause between two discoveries when only impostors answer, in
+ * milliseconds.
+ */
+export def const MAX_BACKOFF_MS as int init 30000;
+
+# How long a worker that is leaving waits for the master to acknowledge it.
+def const LEAVE_MS as int init 2000;
 
 # How often a waiting loop looks at signals, in milliseconds.
 def const POLL_MS as int init 100;
@@ -123,30 +146,84 @@ export func run(
     if ($name == "") {
         $name = hostName();
     }
+    def served as map of string to kind.Kind;
+    for (def q in $names) {
+        $served[$q] = $kindsByName[$q];
+    }
+    def backoff as int init RETRY_MS;
     while (true) {
-        def addr as string init $c.master;
-        if ($addr == "") {
-            $addr = findMaster($c.discoveryPort, $lg);
-            if ($addr == "") {
+        def addrs as list of string init [$c.master];
+        if ($c.master == "") {
+            $addrs = findMaster($c.discoveryPort, $lg);
+            if (len($addrs) == 0) {
                 return 0;
             }
         }
-        def code as int init session(
-            $addr,
-            $c.token,
-            $name,
-            $refs,
-            $slots,
-            $kindsByName,
-            $lg,
-            $c.verbose);
-        if ($code != AGAIN) {
-            return $code;
+        def code as int init IMPOSTOR;
+        for (def addr in $addrs) {
+            $code = session($addr, $c.token, $name, $refs, $slots, $served, $lg, $c.verbose);
+            if ($code != IMPOSTOR) {
+                break;
+            }
+            if ($c.master == "") {
+                log.warn($lg, "the master did not prove the token", {"address": $addr});
+            }
         }
-        if (pause(RETRY_MS)) {
+        def waitMs as int init RETRY_MS;
+        if ($code == IMPOSTOR) {
+            if ($c.master != "") {
+                log.error(
+                    $lg,
+                    "the master did not prove the token: a different token, or not the master",
+                    {"address": $c.master});
+                return 1;
+            }
+            $waitMs = $backoff;
+            $backoff = nextBackoff($backoff);
+        } elseif ($code != AGAIN) {
+            return $code;
+        } else {
+            $backoff = RETRY_MS;
+        }
+        if (pause($waitMs)) {
             return 0;
         }
     }
+}
+
+/**
+ * The pause before the next discovery after only impostors answered: double the
+ * last, at most `MAX_BACKOFF_MS`.
+ * @param ms {int} the last pause
+ * @return {int} the next
+ */
+export func nextBackoff(ms as int) {
+    if ($ms * 2 > MAX_BACKOFF_MS) {
+        return MAX_BACKOFF_MS;
+    }
+    return $ms * 2;
+}
+
+/**
+ * The kinds a worker runs for a master: the ones it serves that the master named in
+ * `Welcome.queues`.
+ * @param served {map of string to kind.Kind} the kinds this worker serves
+ * @param queues {list of string} `Welcome.queues`
+ * @return {map of string to kind.Kind} the kinds to run
+ * @throws {Error} kind "proto" for a queue this worker does not serve
+ */
+export func runnable(served as map of string to kind.Kind, queues as list of string) {
+    def out as map of string to kind.Kind;
+    for (def q in $queues) {
+        if (not maps.has($served, $q)) {
+            throw Error{
+                kind: "proto",
+                message: "proto: the master named kind " + $q + ", which this worker does not serve"
+            };
+        }
+        $out[$q] = $served[$q];
+    }
+    return $out;
 }
 
 /**
@@ -182,43 +259,81 @@ export func servedKinds(requested as list of string, available as list of string
 
 # --- the control connection -----------------------------------------------------
 
-# One registration with one master, until it ends: an exit status, or AGAIN.
+# The outcome of one exchange run in a task of its own: the answer, or the error.
+def struct Reply {
+    ok as bool,
+    msg as proto.Msg,
+    conn as net.Conn,
+    errKind as string,
+    errMessage as string
+};
+
+# What the worker has been told to do so far, and the command it still owes the
+# master (one that arrived as a signal while a request was in flight).
+def struct Mode {
+    draining as bool,
+    paused as bool,
+    leaving as bool,
+    owed as string
+};
+
+# A reply waited for while watching signals: `abandoned` when a signal made the
+# worker leave before the reply came.
+def struct Watched {
+    reply as Reply,
+    mode as Mode,
+    abandoned as bool
+};
+
+func noReply() {
+    def conn as net.Conn;
+    return Reply{ok: false, msg: proto.Msg.Heartbeat, conn: $conn, errKind: "", errMessage: ""};
+}
+
+# One registration with one master, until it ends: an exit status, AGAIN or IMPOSTOR.
 func session(
     addr as string,
     secret as string,
     name as string,
     refs as list of string,
     slots as int,
-    kindsByName as map of string to kind.Kind,
+    served as map of string to kind.Kind,
     lg as log.Logger,
     verbose as int) {
-    def conn as net.Conn;
-    def welcome as proto.Msg init proto.Msg.Refused{reason: "no answer"};
-    try {
-        $conn = net.connect($addr);
-        def nonce as string init challengeNonce($conn);
-        $welcome = wire.ask(
-            $conn,
+    # Nothing is held yet, so the first INT or TERM ends the wait.
+    def opened as Watched init watch(
+        opener(
+            $addr,
             proto.Msg.Hello{
                 protocol: release.PROTOCOL,
                 node: $name,
                 kinds: $refs,
                 slots: $slots,
-                proof: proto.proof($secret, $nonce)
+                nonce: "",
+                proof: ""
             },
-            proto.MAX_FRAME);
-    } catch (e) {
-        if ($e.kind == "cancelled") {
-            throw $e;
+            $secret),
+        Mode{draining: true, paused: false, leaving: false, owed: ""},
+        $lg);
+    if ($opened.abandoned) {
+        log.info($lg, "stopping", {});
+        return 0;
+    }
+    def r as Reply init $opened.reply;
+    if (not $r.ok) {
+        wire.closeQuietly($r.conn);
+        if ($r.errKind == "auth") {
+            return IMPOSTOR;
         }
         log.warn(
             $lg,
             "cannot reach the master",
-            {"address": $addr, "error": $e.kind + ": " + $e.message});
+            {"address": $addr, "error": $r.errKind + ": " + $r.errMessage});
         return AGAIN;
     }
+    def conn as net.Conn init $r.conn;
     defer wire.closeQuietly($conn);
-    match ($welcome) {
+    match ($r.msg) {
         when Welcome(w) {
             if (len($w.queues) == 0) {
                 log.error(
@@ -227,6 +342,20 @@ func session(
                     {"kinds": strings.join($refs, ",")});
                 leaveQuietly($conn);
                 return 1;
+            }
+            def kindsToRun as map of string to kind.Kind;
+            def problem as string init "";
+            try {
+                $kindsToRun = runnable($served, $w.queues);
+            } catch (e) {
+                $problem = $e.message;
+            }
+            if ($problem == "" and $w.heartbeatMs < 1) {
+                $problem = "heartbeatMs must be positive";
+            }
+            if ($problem != "") {
+                log.warn($lg, "unusable Welcome", {"address": $addr, "error": $problem});
+                return AGAIN;
             }
             log.info(
                 $lg,
@@ -245,56 +374,125 @@ func session(
                     $w.nodeId,
                     $i,
                     $w.queues,
-                    $kindsByName,
+                    $kindsToRun,
                     $lg,
                     $verbose);
             }
             defer stopAll($workers);
             return beat($conn, $w.heartbeatMs, $lg);
         }
-        when Refused(r) {
-            log.error($lg, "the master refused this worker", {"reason": $r.reason});
+        when Refused(x) {
+            log.error($lg, "the master refused this worker", {"reason": $x.reason});
             return 1;
         }
         else {
-            log.warn($lg, "unexpected answer to Hello", {"answer": proto.name($welcome)});
+            log.warn($lg, "unexpected answer to Hello", {"answer": proto.name($r.msg)});
             return AGAIN;
         }
     }
 }
 
-# What the worker has been told to do so far.
-def struct Mode {
-    draining as bool,
-    paused as bool,
-    leaving as bool
-};
+# Connect and open in a task of its own, so that signals are seen meanwhile.
+func opener(addr as string, opening as proto.Msg, secret as string) {
+    return spawn {
+        def r as Reply init noReply();
+        try {
+            $r.conn = net.connect($addr);
+            $r.msg = wire.open($r.conn, $opening, $secret);
+            $r.ok = true;
+        } catch (e) {
+            if ($e.kind == "cancelled") {
+                wire.closeQuietly($r.conn);
+                throw $e;
+            }
+            $r.errKind = $e.kind;
+            $r.errMessage = $e.message;
+        }
+        return $r;
+    };
+}
+
+# One request and its answer, in a task of its own.
+func asker(conn as net.Conn, m as proto.Msg) {
+    return spawn {
+        def r as Reply init noReply();
+        try {
+            $r.msg = wire.request($conn, $m, proto.MAX_FRAME, proto.ANSWER_MS);
+            $r.ok = true;
+        } catch (e) {
+            if ($e.kind == "cancelled") {
+                throw $e;
+            }
+            $r.errKind = $e.kind;
+            $r.errMessage = $e.message;
+        }
+        return $r;
+    };
+}
+
+# Wait for a reply, acting on signals every POLL_MS; a signal that makes the worker
+# leave abandons the request.
+func watch(t as task of Reply, mode as Mode, lg as log.Logger) {
+    while (true) {
+        def done as bool init true;
+        def r as Reply init noReply();
+        try {
+            $r = task.waitTimeout($t, POLL_MS);
+        } catch (e) {
+            if ($e.kind != "timeout" or task.poll($t)) {
+                throw $e;
+            }
+            $done = false;
+        }
+        if ($done) {
+            return Watched{reply: $r, mode: $mode, abandoned: false};
+        }
+        $mode = onSignals($mode, $lg);
+        if ($mode.leaving) {
+            task.cancel($t);
+            task.discard($t);
+            return Watched{reply: noReply(), mode: $mode, abandoned: true};
+        }
+    }
+}
 
 # Heartbeats and commands until the session ends.
 func beat(conn as net.Conn, heartbeatMs as int, lg as log.Logger) {
-    def mode as Mode init Mode{draining: false, paused: false, leaving: false};
+    def mode as Mode init Mode{draining: false, paused: false, leaving: false, owed: ""};
     while (true) {
-        $mode = awaitBeat($conn, $heartbeatMs, $mode, $lg);
+        $mode = awaitBeat($heartbeatMs, $mode, $lg);
+        while (not $mode.leaving and $mode.owed != "") {
+            def action as string init $mode.owed;
+            $mode.owed = "";
+            def told as Watched init watch(
+                asker($conn, proto.Msg.Control{action: $action}),
+                $mode,
+                $lg);
+            $mode = $told.mode;
+            if ($told.abandoned) {
+                log.info($lg, "leaving now", {});
+                return 0;
+            }
+            if (not $told.reply.ok) {
+                return lost($mode, $told.reply, $lg);
+            }
+        }
         if ($mode.leaving) {
             log.info($lg, "leaving now", {});
             leaveQuietly($conn);
             return 0;
         }
-        def reply as proto.Msg init proto.Msg.Refused{reason: ""};
-        try {
-            $reply = wire.ask($conn, proto.Msg.Heartbeat, proto.MAX_FRAME);
-        } catch (e) {
-            if ($e.kind == "cancelled") {
-                throw $e;
-            }
-            if ($mode.draining) {
-                # Nothing left to drain to: the tasks held are the master's to requeue.
-                log.info($lg, "lost the master while draining, leaving", {});
-                return 0;
-            }
-            log.warn($lg, "lost the master", {"error": $e.kind + ": " + $e.message});
-            return AGAIN;
+        def beaten as Watched init watch(asker($conn, proto.Msg.Heartbeat), $mode, $lg);
+        $mode = $beaten.mode;
+        if ($beaten.abandoned) {
+            # The connection is mid-request: closing it tells the master the node left.
+            log.info($lg, "leaving now", {});
+            return 0;
         }
+        if (not $beaten.reply.ok) {
+            return lost($mode, $beaten.reply, $lg);
+        }
+        def reply as proto.Msg init $beaten.reply.msg;
         match ($reply) {
             when Ack(a) {
             }
@@ -316,24 +514,39 @@ func beat(conn as net.Conn, heartbeatMs as int, lg as log.Logger) {
                     {"reason": $r.reason});
                 return AGAIN;
             }
-            else { return AGAIN; }
+            else {
+                log.warn($lg, "unexpected answer to Heartbeat", {"answer": proto.name($reply)});
+                return AGAIN;
+            }
         }
     }
 }
 
+# The control connection broke or the master stopped answering.
+func lost(mode as Mode, r as Reply, lg as log.Logger) {
+    if ($mode.draining) {
+        # Nothing left to drain to: the tasks held are the master's to requeue.
+        log.info($lg, "lost the master while draining, leaving", {});
+        return 0;
+    }
+    log.warn($lg, "lost the master", {"error": $r.errKind + ": " + $r.errMessage});
+    return AGAIN;
+}
+
 # Wait one heartbeat, acting on signals as they arrive.
-func awaitBeat(conn as net.Conn, heartbeatMs as int, mode as Mode, lg as log.Logger) {
+func awaitBeat(heartbeatMs as int, mode as Mode, lg as log.Logger) {
     def waited as int init 0;
-    while ($waited < $heartbeatMs and not $mode.leaving) {
+    while ($waited < $heartbeatMs and not $mode.leaving and $mode.owed == "") {
         sleepMs(POLL_MS);
         $waited = $waited + POLL_MS;
-        $mode = onSignals($conn, $mode, $lg);
+        $mode = onSignals($mode, $lg);
     }
     return $mode;
 }
 
-# INT or TERM: drain the first time, leave the second. USR2: toggle pause.
-func onSignals(conn as net.Conn, mode as Mode, lg as log.Logger) {
+# INT or TERM: drain the first time, leave the second. USR2: toggle pause. What the
+# master must hear is left in `owed` for the next request.
+func onSignals(mode as Mode, lg as log.Logger) {
     if (os.gotSignal("int") or os.gotSignal("term")) {
         if ($mode.draining) {
             $mode.leaving = true;
@@ -341,11 +554,11 @@ func onSignals(conn as net.Conn, mode as Mode, lg as log.Logger) {
         }
         log.info($lg, "draining: finishing the tasks held, then leaving", {});
         $mode.draining = true;
-        tellMaster($conn, "drain");
+        $mode.owed = "drain";
     }
     if (os.gotSignal("usr2") and not $mode.draining) {
         $mode.paused = not $mode.paused;
-        tellMaster($conn, pauseAction($mode.paused));
+        $mode.owed = pauseAction($mode.paused);
     }
     return $mode;
 }
@@ -366,19 +579,16 @@ func pauseAction(paused as bool) {
     return "resume";
 }
 
-# Send a Control and read its answer; a failure shows up at the next heartbeat.
-func tellMaster(conn as net.Conn, action as string) {
+# Tell the master the node leaves, waiting briefly for its answer; the closing
+# connection tells it anyway.
+func leaveQuietly(conn as net.Conn) {
     try {
-        wire.ask($conn, proto.Msg.Control{action: $action}, proto.MAX_FRAME);
+        wire.request($conn, proto.Msg.Control{action: "leave"}, proto.MAX_FRAME, LEAVE_MS);
     } catch (e) {
         if ($e.kind == "cancelled") {
             throw $e;
         }
     }
-}
-
-func leaveQuietly(conn as net.Conn) {
-    tellMaster($conn, "leave");
 }
 
 # --- slots ----------------------------------------------------------------------
@@ -445,23 +655,48 @@ func slotSession(
     }
     defer wire.closeQuietly($conn);
     try {
-        def nonce as string init challengeNonce($conn);
-        def welcome as proto.Msg init wire.ask(
+        def welcome as proto.Msg init wire.open(
             $conn,
             proto.Msg.Attach{
                 protocol: release.PROTOCOL,
                 nodeId: $nodeId,
                 slot: $slot,
-                proof: proto.proof($secret, $nonce)
+                nonce: "",
+                proof: ""
             },
-            proto.MAX_FRAME);
-        if (proto.name($welcome) != "Welcome") {
-            return 0;
+            $secret);
+        if (proto.name($welcome) == "Welcome") {
+            return serveSlot($conn, $queues, $kindsByName, $slot, $lg, $verbose);
         }
-        return serveSlot($conn, $queues, $kindsByName, $slot, $lg, $verbose);
+        match ($welcome) {
+            when Refused(r) {
+                log.warn(
+                    $lg,
+                    "the master refused a slot",
+                    {"slot": "{$slot}", "reason": $r.reason});
+                return 0;
+            }
+            when Problem(p) {
+                log.warn(
+                    $lg,
+                    "the master refused a slot",
+                    {"slot": "{$slot}", "error": $p.errorKind + ": " + $p.message});
+                return AGAIN;
+            }
+            else {
+                log.warn(
+                    $lg,
+                    "unexpected answer to Attach",
+                    {"slot": "{$slot}", "answer": proto.name($welcome)});
+                return AGAIN;
+            }
+        }
     } catch (e) {
         if ($e.kind == "cancelled") {
             throw $e;
+        }
+        if ($e.kind == "auth") {
+            log.warn($lg, "the master did not prove the token", {"slot": "{$slot}"});
         }
     }
     return AGAIN;
@@ -475,19 +710,66 @@ func serveSlot(
     lg as log.Logger,
     verbose as int) {
     while (true) {
-        def m as proto.Msg init wire.ask($conn, proto.Msg.Lease{queues: $queues}, proto.MAX_FRAME);
+        def m as proto.Msg init wire.request(
+            $conn,
+            proto.Msg.Lease{queues: $queues},
+            proto.MAX_FRAME,
+            proto.ANSWER_MS);
         match ($m) {
             when Task(t) {
                 logReceived($lg, $verbose, $slot, $t.taskId, $t.jobId, $t.kind, $t.payload);
-                def outcome as proto.Msg init execute($kindsByName, $t.taskId, $t.kind, $t.payload);
+                def outcome as proto.Msg init fitted(
+                    execute($kindsByName, $t.taskId, $t.kind, $t.payload),
+                    $t.taskId,
+                    proto.MAX_FRAME);
                 logFinished($lg, $verbose, $slot, $outcome);
-                wire.ask($conn, $outcome, proto.MAX_FRAME);
+                wire.request($conn, $outcome, proto.MAX_FRAME, proto.ANSWER_MS);
             }
             when Idle(i) { sleepMs($i.retryMs); }
-            when Refused(r) { return 0; }
-            else { return AGAIN; }
+            when Refused(r) {
+                log.info(
+                    $lg,
+                    "the master stopped a slot",
+                    {"slot": "{$slot}", "reason": $r.reason});
+                return 0;
+            }
+            else {
+                log.warn(
+                    $lg,
+                    "unexpected answer to Lease",
+                    {"slot": "{$slot}", "answer": proto.name($m)});
+                return AGAIN;
+            }
         }
     }
+}
+
+/**
+ * The outcome to send for a task: `outcome` itself, or `Failed` with `errorKind`
+ * "limit" when it does not fit in a frame of `maxBytes`.
+ * @param outcome {proto.Msg} `Result` or `Failed`
+ * @param taskId {string} the task
+ * @param maxBytes {int} the frame cap
+ * @return {proto.Msg} the message to send
+ */
+export func fitted(outcome as proto.Msg, taskId as string, maxBytes as int) {
+    def problem as string init "";
+    try {
+        proto.frame($outcome, $maxBytes);
+    } catch (e) {
+        if ($e.kind != "limit") {
+            throw $e;
+        }
+        $problem = $e.message;
+    }
+    if ($problem == "") {
+        return $outcome;
+    }
+    return proto.Msg.Failed{
+        taskId: $taskId,
+        errorKind: "limit",
+        message: "the result is too large to send: " + $problem
+    };
 }
 
 /**
@@ -609,33 +891,21 @@ export func shorten(text as string) {
 
 # --- helpers --------------------------------------------------------------------
 
-# Read the master's Challenge and return its nonce.
-func challengeNonce(conn as net.Conn) {
-    net.setReadDeadline($conn, 10000);
-    def m as proto.Msg init wire.receive($conn, proto.MAX_FRAME);
-    net.setReadDeadline($conn, 0);
-    match ($m) {
-        when Challenge(c) { return $c.nonce; }
-        else {
-            throw Error{kind: "proto", message: "proto: expected Challenge, got " + proto.name($m)};
-        }
-    }
-}
-
-# Discover the master, asking again every RETRY_MS; "" when a signal ends the wait.
+# Discover masters, asking again every RETRY_MS: every address that answered, in
+# the order of the answers; none when a signal ends the wait.
 func findMaster(port as int, lg as log.Logger) {
     def told as bool init false;
     while (true) {
         def found as list of string init beacon.discover($port, beacon.DISCOVER_MS);
         if (len($found) > 0) {
-            return $found[0];
+            return $found;
         }
         if (not $told) {
             log.info($lg, "looking for a master", {"port": "{$port}"});
             $told = true;
         }
         if (pause(RETRY_MS)) {
-            return "";
+            return [];
         }
     }
 }

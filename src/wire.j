@@ -56,6 +56,87 @@ export func ask(conn as net.Conn, m as proto.Msg, maxBytes as int) {
 }
 
 /**
+ * Read one message, waiting at most `waitMs` for all of it; the deadline is cleared
+ * afterwards.
+ * @param conn {net.Conn} the connection
+ * @param maxBytes {int} the cap on the frame body
+ * @param waitMs {int} the longest wait, in milliseconds (at least 1)
+ * @return {proto.Msg} the message
+ * @throws {Error} as `receive`; kind "timeout" when nothing whole arrived in time
+ */
+export func receiveWithin(conn as net.Conn, maxBytes as int, waitMs as int) {
+    net.setReadDeadline($conn, $waitMs);
+    def m as proto.Msg init receive($conn, $maxBytes);
+    net.setReadDeadline($conn, 0);
+    return $m;
+}
+
+/**
+ * Send a request and read the answer, waiting at most `waitMs` for it once the
+ * request is written.
+ * @param conn {net.Conn} the connection
+ * @param m {proto.Msg} the request
+ * @param maxBytes {int} the cap on either frame
+ * @param waitMs {int} the longest wait for the answer, in milliseconds
+ * @return {proto.Msg} the answer
+ * @throws {Error} as `send` and `receiveWithin`
+ */
+export func request(conn as net.Conn, m as proto.Msg, maxBytes as int, waitMs as int) {
+    send($conn, $m, $maxBytes);
+    return receiveWithin($conn, $maxBytes, $waitMs);
+}
+
+/**
+ * The peer's side of an opening: read the master's `Challenge`, send `opening` with
+ * a fresh nonce and its proof, and read the answer. A `Welcome` is returned only
+ * once its proof checks out, so nothing else is sent to a master that has not
+ * proved the secret (with no secret, nothing is checked).
+ * @param conn {net.Conn} a new connection to the master
+ * @param opening {proto.Msg} `Hello`, `Attach` or `Client`; its nonce and proof are filled in
+ * @param secret {string} the shared secret, "" for none
+ * @return {proto.Msg} the answer: `Welcome`, `Refused`, or whatever else the master sent
+ * @throws {Error} kind "auth" for a `Welcome` without the right proof; "proto" when
+ *     the first message is no `Challenge`; the errors of `receiveWithin`
+ */
+export func open(conn as net.Conn, opening as proto.Msg, secret as string) {
+    def first as proto.Msg init receiveWithin($conn, proto.MAX_FRAME, proto.OPENING_MS);
+    def masterNonce as string init "";
+    match ($first) {
+        when Challenge(c) { $masterNonce = $c.nonce; }
+        else {
+            throw Error{
+                kind: "proto",
+                message: "proto: expected Challenge, got " + proto.name($first)
+            };
+        }
+    }
+    def mine as string init proto.nonce();
+    def answer as proto.Msg init request(
+        $conn,
+        proto.sign($opening, $secret, $masterNonce, $mine),
+        proto.MAX_FRAME,
+        proto.ANSWER_MS);
+    match ($answer) {
+        when Welcome(w) {
+            if (not proto.checkMasterProof(
+                $secret,
+                proto.roleOf($opening),
+                $masterNonce,
+                $mine,
+                $w.proof)) {
+                throw Error{
+                    kind: "auth",
+                    message: "wire: the master did not prove the shared secret"
+                };
+            }
+        }
+        else {
+        }
+    }
+    return $answer;
+}
+
+/**
  * Close a connection, ignoring a failure: for cleanup paths, where the connection
  * may already be gone.
  * @param conn {net.Conn} the connection

@@ -8,8 +8,9 @@ below a number by splitting the range into blocks.
 
 ## The contract
 
-A kind is a `kind.Kind` (`src/kind.j`): a name, a version, and six functions. The
-master calls five of them, the worker one.
+A kind is a `kind.Kind` (`src/kind.j`): a name, a version, the names of its options,
+which of them are input files, and six functions. The master calls five of the
+functions, the worker one.
 
 | Function | Where | Gets | Returns |
 |---|---|---|---|
@@ -61,6 +62,8 @@ export func define() {
     return kind.Kind{
         name: "primes",
         version: "1.0.0",
+        options: ["below"],
+        files: [],
         begin: begin,
         plan: plan,
         work: work,
@@ -76,13 +79,22 @@ lowercase letters or digits. The version is SemVer; a worker serves a kind only 
 its version matches the master's exactly, so raise it whenever the payload, result
 or meaning changes.
 
+`options` lists every option the kind takes; `kind.begin` refuses a job naming any
+other (`-o digit=100`) with kind `"value"` before the kind's own `begin` runs.
+`files` lists the options that name an input file (`wordcount`: `["input"]`): on a
+master such an option must be uploaded with the job (`submit -f input=PATH`), and a
+path given with `-o` is refused, so a job never reads a file of the master's own.
+`distributed local` reads the path as given.
+
 ## 2. `begin`: check the options
 
 Options arrive as an object. From the command line (`-o below=1000000`) every value
 is a string, so read them with `kind.optionInt` and `kind.optionString`, which accept
-both strings and JSON numbers. Refuse bad input here, with an error of kind
-`"value"`: the master then refuses the job (`submit` prints why) instead of starting
-it.
+both strings and JSON numbers; `kind.hasOption` tells whether one is given. Refuse
+bad input here, with an error of kind `"value"`, including options that contradict
+each other (`sleep` refuses `seconds` with `ms`): the master then refuses the job
+(`submit` prints why) instead of starting it. Range-check a value before computing
+with it, so a huge one is `"value"`, not an overflow.
 
 ```jennifer
 func begin(spec as json.Value) {
@@ -134,9 +146,11 @@ task of about two seconds. It is 0 until the first results are in; then use a
 default. A kind that never returns `done: true` describes an endless job (`pi` and
 `sleep` can be endless).
 
-Keep payloads small: a payload is one network message (at most 4 MiB). Send ranges,
-positions or names, not data, unless the data is the point (`wordcount` sends its
-text slices).
+Keep payloads small: a payload is one network message. Send ranges, positions or
+names, not data, unless the data is the point (`wordcount` sends its text slices).
+A payload or result whose JSON encoding passes `kind.MAX_MESSAGE` (a frame, 4 MiB,
+less 64 KiB) throws `"limit"` in `kind.plan` / `kind.work`. Escaping counts: a
+control character or `<` encodes to six bytes.
 
 ## 4. `work`: one task, on a worker
 
@@ -206,6 +220,9 @@ Results arrive **in any order**: `merge` must reach the same accumulator whateve
 order. Adding counts is order-free. A kind whose output has an order (`pi` writes the
 digits in sequence) keeps early arrivals aside in the accumulator and releases them
 when the gap before them is filled; `index` (the task's planning position) helps.
+Bound what waits: `pi` and `exec` throw `"limit"` once more than `kind.MAX_PENDING`
+results (or `kind.MAX_PENDING_BYTES` of output) wait for one that does not come, and
+change the accumulator in place (`json.set`, `json.remove`) instead of rebuilding it.
 
 `emit` is text appended to the job's output file (`var/jobs/<id>/output.txt`), for
 kinds that produce a stream rather than one result. `""` for none.
@@ -276,12 +293,20 @@ func testTheResultDoesNotDependOnTheBlockSize() {
 func testBelowMustBeAtLeastTwo() {
     testing.assertThrowsArgs("begin", [json.map({"below": 1})], "value");
 }
+
+func beginChecked(spec as json.Value) {
+    kind.begin(define(), $spec);
+}
+
+func testUnknownOptionsAreRefused() {
+    testing.assertThrowsArgs("beginChecked", [json.map({"bellow": 10})], "value");
+}
 ```
 
 ```sh
 $ jennifer test src/kinds/primes_test.j
 ...
-4 passed, 0 failed, 4 total
+5 passed, 0 failed, 5 total
 ```
 
 The third test is the one to keep in every kind: the result must not depend on how
@@ -315,15 +340,16 @@ shows the job, and under KIND the measured units per second and overhead.
 
 - `name` is the queue name; `version` changes whenever payloads, results or their
   meaning change.
-- Options are read with `kind.optionInt` / `optionString`; bad ones throw `"value"`
-  in `begin`.
+- `options` names every option, `files` the input files among them.
+- Options are read with `kind.optionInt` / `optionString`; bad or contradictory ones
+  throw `"value"` in `begin`.
 - `plan` hands out a few tasks per call and keeps its position in the cursor.
 - Payloads are small and self-contained; `work` is pure and reports units that track
   its cost.
 - `merge` is order-free and cheap; output that must be in order is released in
-  order.
+  order, and what waits for it is bounded.
 - The result is the same however the job is cut (test it), and the same as
   `distributed local`.
-- Files a job needs are uploaded with `submit -f key=path`; the kind gets the stored
-  path in option `key` and reads it in `begin` / `plan` (on the master). Workers get
-  only payloads.
+- Files a job needs are listed in `files` and uploaded with `submit -f key=path`; the
+  kind gets the stored path in option `key` and reads it in `begin` / `plan` (on the
+  master). Workers get only payloads.

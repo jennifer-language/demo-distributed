@@ -35,7 +35,9 @@
  *
  * Results arrive in any order; the accumulator holds blocks
  * that are ahead of the next expected position and emits the digits in order as soon
- * as they are contiguous, so the job's output file is the expansion itself.
+ * as they are contiguous, so the job's output file is the expansion itself. At most
+ * `kind.MAX_PENDING` blocks (`kind.MAX_PENDING_BYTES` digits) wait; one more fails
+ * the job with `"limit"` (a block that never arrives).
  * @module pi
  * @author mplx <jennifer@mplx.dev>
  * @license LGPL-3.0-only
@@ -43,7 +45,6 @@
 
 use json;
 use math;
-use maps;
 use strings;
 use convert;
 
@@ -89,6 +90,8 @@ export func define() {
     return kind.Kind{
         name: "pi",
         version: "1.0.0",
+        options: ["start", "digits"],
+        files: [],
         begin: begin,
         plan: plan,
         work: work,
@@ -214,71 +217,77 @@ func work(payload as json.Value) {
     };
 }
 
-# The accumulator: the position after the last digit emitted, the job's first
-# position, the leading digits for the result, and the blocks that arrived ahead of
-# their turn, keyed by their start position.
+# The accumulator: the job's first position, the position after the last digit
+# emitted, the leading digits for the result, and the blocks that arrived ahead of
+# their turn, keyed by their start position, with their total length. Changed in
+# place, so a merge costs what its own blocks do, not what is waiting.
 func merge(acc as json.Value, index as int, result as json.Value) {
-    def st as Acc init readAcc($acc);
-    $st.pending[convert.toString(json.asInt($result, "/start"))] = json.asString($result, "/hex");
+    def doc as json.Value init complete($acc);
+    def hex as string init json.asString($result, "/hex");
+    def waiting as int init json.asInt($doc, "/pendingBytes") + len($hex);
+    $doc = json.set($doc, "/pending/" + convert.toString(json.asInt($result, "/start")), $hex);
+    def next as int init json.asInt($doc, "/next");
+    def head as string init json.asString($doc, "/head");
     def emitted as list of string;
-    def key as string init convert.toString($st.next);
-    while (maps.has($st.pending, $key)) {
-        def hex as string init $st.pending[$key];
-        $emitted[] = $hex;
-        $st.pending = maps.without($st.pending, [$key]);
-        $st.next = $st.next + len($hex);
-        if (len($st.head) < HEAD_DIGITS) {
-            $st.head = $st.head + $hex[..math.min(len($hex), HEAD_DIGITS - len($st.head))];
+    def ptr as string init "/pending/" + convert.toString($next);
+    while (json.has($doc, $ptr)) {
+        def block as string init json.asString($doc, $ptr);
+        $doc = json.remove($doc, $ptr);
+        $emitted[] = $block;
+        $waiting = $waiting - len($block);
+        $next = $next + len($block);
+        if (len($head) < HEAD_DIGITS) {
+            $head = $head + $block[..math.min(len($block), HEAD_DIGITS - len($head))];
         }
-        $key = convert.toString($st.next);
+        $ptr = "/pending/" + convert.toString($next);
     }
-    return kind.Merged{acc: writeAcc($st), emit: strings.join($emitted, "")};
+    def blocks as int init json.length($doc, "/pending");
+    if ($blocks > kind.MAX_PENDING or $waiting > kind.MAX_PENDING_BYTES) {
+        throw Error{
+            kind: "limit",
+            message: "pi: {$blocks} blocks ({$waiting} digits) wait for the one at position {$next}"
+        };
+    }
+    $doc = json.set($doc, "/next", $next);
+    $doc = json.set($doc, "/head", $head);
+    $doc = json.set($doc, "/pendingBytes", $waiting);
+    return kind.Merged{acc: $doc, emit: strings.join($emitted, "")};
 }
 
 func finish(acc as json.Value) {
-    def st as Acc init readAcc($acc);
-    def doc as json.Value init json.map({"start": $st.start, "digits": $st.next - $st.start});
-    $doc = json.set($doc, "/head", $st.head);
-    return $doc;
+    def doc as json.Value init complete($acc);
+    def start as int init json.asInt($doc, "/start");
+    def out as json.Value init json.map({
+        "start": $start,
+        "digits": json.asInt($doc, "/next") - $start
+    });
+    $out = json.set($out, "/head", json.asString($doc, "/head"));
+    return $out;
 }
 
 func progress(acc as json.Value) {
-    def st as Acc init readAcc($acc);
-    def n as int init $st.next - $st.start;
-    def waiting as int init len($st.pending);
-    return "{$n} hex digits from position {$st.start}, {$waiting} blocks waiting";
+    def doc as json.Value init complete($acc);
+    def start as int init json.asInt($doc, "/start");
+    def n as int init json.asInt($doc, "/next") - $start;
+    def waiting as int init json.length($doc, "/pending");
+    return "{$n} hex digits from position {$start}, {$waiting} blocks waiting";
 }
 
-# --- the accumulator ------------------------------------------------------------
-
-def struct Acc {
-    start as int,
-    next as int,
-    head as string,
-    pending as map of string to string
-};
-
-func readAcc(acc as json.Value) {
-    def st as Acc init Acc{
-        start: json.asInt($acc, "/start"),
-        next: json.asInt($acc, "/start"),
-        head: "",
-        pending: {}
-    };
-    if (json.has($acc, "/next")) {
-        $st.next = json.asInt($acc, "/next");
-        $st.head = json.asString($acc, "/head");
-        for (def k in json.keys($acc, "/pending")) {
-            $st.pending[$k] = json.asString($acc, "/pending/" + $k);
-        }
+# The accumulator with every field: `begin` sets only `start`.
+func complete(acc as json.Value) {
+    def doc as json.Value init $acc;
+    if (not json.has($doc, "/next")) {
+        $doc = json.set($doc, "/next", json.asInt($doc, "/start"));
+        $doc = json.set($doc, "/head", "");
+        $doc = json.set($doc, "/pending", json.map());
     }
-    return $st;
-}
-
-func writeAcc(st as Acc) {
-    def doc as json.Value init json.map({"start": $st.start, "next": $st.next});
-    $doc = json.set($doc, "/head", $st.head);
-    $doc = json.set($doc, "/pending", json.map($st.pending));
+    if (not json.has($doc, "/pendingBytes")) {
+        def total as int init 0;
+        for (def k in json.keys($doc, "/pending")) {
+            $total = $total + len(json.asString($doc, "/pending/" + $k));
+        }
+        $doc = json.set($doc, "/pendingBytes", $total);
+    }
     return $doc;
 }
 

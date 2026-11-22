@@ -9,7 +9,7 @@
 use testing;
 
 def const DOC as string init '{"s": "x", "i": 3, "f": 1.5, "b": true, "l": ["a", "b"], ' +
-    '"m": {"k": null}, "bad": [1]}';
+    '"m": {"k": null}, "bad": [1], "huge": 99999999999999999999}';
 
 func read(kindOf as string, ptr as string) {
     def doc as json.Value init json.decode(DOC);
@@ -46,6 +46,7 @@ func testMissingOrMistypedThrowsTheCallersKind() {
     testing.assertThrowsArgs("read", ["strings", "/s"], "test");
     testing.assertThrowsArgs("read", ["value", "/m/x"], "test");
     testing.assertThrowsArgs("read", ["list", "/m"], "test");
+    testing.assertThrowsArgs("read", ["int", "/huge"], "test");
 }
 
 func testMessageNamesThePointer() {

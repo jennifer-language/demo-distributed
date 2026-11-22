@@ -5,8 +5,9 @@
 /**
  * Job kinds: the code a user writes to put a computation on the cluster.
  *
- * A kind is a `Kind` struct of six functions. The master calls four of them, the
- * worker one, and both know the kind by its name and version:
+ * A kind is a `Kind` struct: a name, a version, the option names it takes, and six
+ * functions. The master calls five of them, the worker one, and both know the kind
+ * by its name and version:
  *
  *     begin(spec)                  -> Begun{acc, cursor}   master: a job arrives
  *     plan(spec, cursor, units)    -> Batch{payloads, cursor, done}
@@ -31,14 +32,19 @@
  * Specs, cursors, payloads, results and accumulators are `json.Value`: that is what
  * crosses the network and what the master persists. A spec is an object of
  * options; read them with `optionString` and `optionInt`, which also accept the
- * strings the command line sends.
+ * strings the command line sends. `options` lists every option a kind takes; the
+ * `begin` wrapper refuses any other. `files` lists the options that name an input
+ * file: on the master such an option must be uploaded with the job (`checkFiles`),
+ * so a job can never name a file of the master's own.
  *
  * `work` runs on a worker and should be pure. The master-side functions may read
  * files the spec names (a job's input), but never write: the master owns the job's
  * output through `emit`.
  *
  * The functions here wrap each call, so a kind returning the wrong shape fails with
- * a clear `"kind"` error instead of somewhere deep in the scheduler.
+ * a clear `"kind"` error instead of somewhere deep in the scheduler. A payload or
+ * result whose JSON encoding passes `MAX_MESSAGE` throws `"limit"` where it is made,
+ * not as an oversized frame later.
  * @module kind
  * @author mplx <jennifer@mplx.dev>
  * @license LGPL-3.0-only
@@ -46,10 +52,13 @@
 
 use json;
 use maps;
+use lists;
 use strings;
 use convert;
+use encoding;
 
 import "semver.j";
+import "./proto.j" as proto;
 
 /**
  * The most tasks one `plan` call may return.
@@ -60,6 +69,23 @@ export def const MAX_BATCH as int init 1000;
  * The longest kind name.
  */
 export def const MAX_NAME as int init 32;
+
+/**
+ * The most bytes a payload or a result may take, JSON-encoded: a frame's cap less
+ * room for the message around it.
+ */
+export def const MAX_MESSAGE as int init proto.MAX_FRAME - 65_536;
+
+/**
+ * The most results a kind that releases output in order keeps waiting for an earlier
+ * one (`pi`, `exec`); one more fails the job with `"limit"`.
+ */
+export def const MAX_PENDING as int init 1000;
+
+/**
+ * The most bytes of output those waiting results may hold together.
+ */
+export def const MAX_PENDING_BYTES as int init 16_777_216;
 
 /**
  * What `begin` returns: the empty accumulator and the first cursor.
@@ -120,6 +146,9 @@ export def struct LocalRun {
  * A job kind. See the module description for each function's contract.
  * @field name {string} the kind's name, which is also its queue's name
  * @field version {string} SemVer; master and worker must agree on it exactly
+ * @field options {list of string} every option the kind takes
+ * @field files {list of string} the options that name an input file (uploaded to the
+ *     master with the job), a subset of `options`
  * @field begin {func} `func(spec as json.Value)` returning `Begun`
  * @field plan {func} `func(spec as json.Value, cursor as json.Value, units as int)`,
  *     returning `Batch`
@@ -132,6 +161,8 @@ export def struct LocalRun {
 export def struct Kind {
     name as string,
     version as string,
+    options as list of string,
+    files as list of string,
     begin as func,
     plan as func,
     work as func,
@@ -200,6 +231,18 @@ export func validate(k as Kind) {
         $k.finish == null or $k.progress == null) {
         fail("kind " + $k.name + ": every function must be set");
     }
+    def seen as map of string to bool;
+    for (def o in $k.options) {
+        if ($o == "" or maps.has($seen, $o)) {
+            fail("kind " + $k.name + ": option names must be non-empty and distinct");
+        }
+        $seen[$o] = true;
+    }
+    for (def f in $k.files) {
+        if (not maps.has($seen, $f)) {
+            fail("kind " + $k.name + ": file option " + $f + " is not one of its options");
+        }
+    }
     return $k;
 }
 
@@ -224,14 +267,72 @@ export func registry(kinds as list of Kind) {
 # --- calling a kind -------------------------------------------------------------
 
 /**
- * Start a job: the kind's `begin`.
+ * Start a job: the kind's `begin`, after refusing options the kind does not take.
  * @param k {Kind} the kind
  * @param spec {json.Value} the job's input
  * @return {Begun} the first accumulator and cursor
+ * @throws {Error} kind "value" for a spec that is not an object or names an unknown
+ *     option, and whatever the kind's `begin` throws
  */
 export func begin(k as Kind, spec as json.Value) {
+    checkOptions($k, $spec);
     def b as Begun init $k.begin($spec);
     return $b;
+}
+
+/**
+ * Refuse a spec naming an option the kind does not take.
+ * @param k {Kind} the kind
+ * @param spec {json.Value} the job's options, an object or null
+ * @throws {Error} kind "value" naming the first unknown option
+ */
+export func checkOptions(k as Kind, spec as json.Value) {
+    def t as string init json.typeOf($spec);
+    if ($t == "null") {
+        return;
+    }
+    if ($t != "map") {
+        throw Error{kind: "value", message: "a job spec must be an object of options"};
+    }
+    for (def name in json.keys($spec)) {
+        if (not lists.contains($k.options, $name)) {
+            throw Error{
+                kind: "value",
+                message: $k.name + ": no option " + $name + " (options: " +
+                    strings.join($k.options, ", ") + ")"
+            };
+        }
+    }
+}
+
+/**
+ * Check a submission's uploads against the kind, on the master, before anything is
+ * written: every upload must be one of the kind's file options, and a file option
+ * must be uploaded, never given as a path (which would name a file of the master's).
+ * @param k {Kind} the kind
+ * @param spec {json.Value} the job's options as submitted, without the uploads
+ * @param uploaded {list of string} the names of the uploaded files
+ * @throws {Error} kind "value" naming the first problem
+ */
+export func checkFiles(k as Kind, spec as json.Value, uploaded as list of string) {
+    for (def name in $uploaded) {
+        if (not lists.contains($k.files, $name)) {
+            throw Error{
+                kind: "value",
+                message: $k.name + ": " + $name + " is not a file option (files: " +
+                    strings.join($k.files, ", ") + ")"
+            };
+        }
+    }
+    for (def name in $k.files) {
+        if (hasOption($spec, $name) and not lists.contains($uploaded, $name)) {
+            throw Error{
+                kind: "value",
+                message: $k.name + ": option " + $name + " is a file: upload it (submit -f " +
+                    $name + "=PATH)"
+            };
+        }
+    }
 }
 
 /**
@@ -241,7 +342,8 @@ export func begin(k as Kind, spec as json.Value) {
  * @param cursor {json.Value} the cursor from the previous call (or `begin`)
  * @param units {int} size budget per task, 0 for the kind's default
  * @return {Batch} the batch
- * @throws {Error} kind "kind" for a negative budget; "limit" for more than `MAX_BATCH` tasks
+ * @throws {Error} kind "kind" for a negative budget; "limit" for more than `MAX_BATCH`
+ *     tasks or a payload whose encoding passes `MAX_MESSAGE`
  */
 export func plan(k as Kind, spec as json.Value, cursor as json.Value, units as int) {
     if ($units < 0) {
@@ -255,6 +357,9 @@ export func plan(k as Kind, spec as json.Value, cursor as json.Value, units as i
                 " tasks, more than " + num(MAX_BATCH)
         };
     }
+    for (def p in $b.payloads) {
+        checkSize($k, "payload", $p);
+    }
     return $b;
 }
 
@@ -263,13 +368,15 @@ export func plan(k as Kind, spec as json.Value, cursor as json.Value, units as i
  * @param k {Kind} the kind
  * @param payload {json.Value} the task's payload
  * @return {Output} the result and its size in units
- * @throws {Error} kind "kind" for negative units
+ * @throws {Error} kind "kind" for negative units; "limit" for a result whose encoding
+ *     passes `MAX_MESSAGE`
  */
 export func work(k as Kind, payload as json.Value) {
     def o as Output init $k.work($payload);
     if ($o.units < 0) {
         fail("kind " + $k.name + ": work reported negative units");
     }
+    checkSize($k, "result", $o.result);
     return $o;
 }
 
@@ -419,7 +526,27 @@ func fail(msg as string) {
     throw Error{kind: "kind", message: $msg};
 }
 
-func hasOption(spec as json.Value, name as string) {
+# A payload or result must fit a frame once encoded: JSON escapes can make it up to
+# six times its text.
+func checkSize(k as Kind, what as string, v as json.Value) {
+    def size as int init encoding.lenBytes(json.encode($v));
+    if ($size > MAX_MESSAGE) {
+        throw Error{
+            kind: "limit",
+            message: "kind " + $k.name + ": a " + $what + " encodes to " + num($size) +
+                " bytes, more than " + num(MAX_MESSAGE)
+        };
+    }
+}
+
+/**
+ * Whether a job spec gives an option.
+ * @param spec {json.Value} the spec, an object or null
+ * @param name {string} the option
+ * @return {bool} true when given
+ * @throws {Error} kind "value" when the spec is neither an object nor null
+ */
+export func hasOption(spec as json.Value, name as string) {
     def t as string init json.typeOf($spec);
     if ($t == "null") {
         return false;

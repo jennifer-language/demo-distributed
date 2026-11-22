@@ -20,10 +20,13 @@ task, how to combine the results. Four come with the demo:
 - **`sleep`** - tasks that just wait a set time (`-o seconds=5` or `-o ms=250`,
   `-o tasks=20`, 0 for endless): a steady workload for trying out the cluster.
 - **`exec`** - runs a script or program, once per task (`-o script=job.sh -o
-  tasks=8`), only from the directory a worker was started with (`--exec-dir`).
+  tasks=8`), only from the directory a worker was started with (`--exec-dir`), in
+  that directory, in its own process group (killed whole at its timeout), with only
+  `PATH`, `HOME` and `LANG` of the worker's environment.
 
 A new kind is one file in `src/kinds/` registered in `src/kinds.j`; `src/kind.j`
-describes the six functions it provides.
+describes its option names and the six functions it provides. Unknown options are
+refused.
 
 ## Requirements
 

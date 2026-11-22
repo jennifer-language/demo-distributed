@@ -35,9 +35,13 @@
  * upload. Client connections take frames up to `MAX_UPLOAD`; everything else is
  * capped at `MAX_FRAME`.
  *
- * **Proof.** With a shared secret configured, `proof` is the hex HMAC-SHA256 of the
- * challenge's nonce keyed with the secret; without one it is "". The secret itself
- * never crosses the network.
+ * **Proof.** Authentication is mutual and bound to the role. Each opening carries the
+ * peer's own fresh `nonce`; with a shared secret configured, the peer's `proof` is
+ * the hex HMAC-SHA256 of `role|masterNonce|peerNonce` (role "hello", "attach" or
+ * "client"), and `Welcome.proof` that of `master|role|masterNonce|peerNonce`, both
+ * keyed with the secret. A peer with a secret checks `Welcome.proof` before sending
+ * anything else. Without a secret both proofs are "". The secret itself never
+ * crosses the network.
  *
  * Socket reading and writing live with the master and worker; this module is pure
  * apart from `nonce`.
@@ -50,6 +54,7 @@ use json;
 use hash;
 use binary;
 use crypto;
+use lists;
 use strings;
 use encoding;
 
@@ -76,14 +81,82 @@ export def const MAX_UPLOAD as int init 67_108_864;
 export def const ACTIONS as list of string init ["pause", "resume", "drain", "leave"];
 
 /**
+ * Random bytes in a nonce; on the wire it is their lowercase hex, twice as long.
+ */
+export def const NONCE_BYTES as int init 16;
+
+/**
+ * The longest wait a master may ask for (`Idle.retryMs`, `Welcome.heartbeatMs`), in
+ * milliseconds.
+ */
+export def const MAX_WAIT_MS as int init 60000;
+
+/**
+ * How long a peer waits for the answer to a request before it counts the connection
+ * as lost, in milliseconds. The master answers within 30 s or closes.
+ */
+export def const ANSWER_MS as int init 40000;
+
+/**
+ * How long a peer waits for the master's `Challenge`, in milliseconds; also the
+ * master's limit for the opening.
+ */
+export def const OPENING_MS as int init 10000;
+
+/**
+ * The role an opening proves, for `proof`: a worker's control connection.
+ */
+export def const ROLE_HELLO as string init "hello";
+
+/**
+ * The role of a worker's slot connection.
+ */
+export def const ROLE_ATTACH as string init "attach";
+
+/**
+ * The role of a client (`submit`) connection.
+ */
+export def const ROLE_CLIENT as string init "client";
+
+# Every variant name, checked before a name is used in a JSON pointer.
+def const VARIANTS as list of string init [
+    "Challenge",
+    "Hello",
+    "Attach",
+    "Client",
+    "Welcome",
+    "Refused",
+    "Heartbeat",
+    "Control",
+    "Lease",
+    "Task",
+    "Idle",
+    "Result",
+    "Failed",
+    "Ack",
+    "Submit",
+    "Accepted",
+    "Query",
+    "Report",
+    "Problem"
+];
+
+/**
  * Every message of the protocol. See the module description for who sends which.
  */
 export def enum Msg {
     Challenge{protocol as int, nonce as string},
-    Hello{protocol as int, node as string, kinds as list of string, slots as int, proof as string},
-    Attach{protocol as int, nodeId as string, slot as int, proof as string},
-    Client{protocol as int, proof as string},
-    Welcome{nodeId as string, queues as list of string, heartbeatMs as int},
+    Hello{
+        protocol as int,
+        node as string,
+        kinds as list of string,
+        slots as int,
+        nonce as string,
+        proof as string
+    },
+    Attach{protocol as int, nodeId as string, slot as int, nonce as string, proof as string},
+    Client{protocol as int, nonce as string, proof as string},
+    Welcome{nodeId as string, queues as list of string, heartbeatMs as int, proof as string},
     Refused{reason as string},
     Heartbeat,
     Control{action as string},
@@ -184,7 +257,8 @@ export func decode(body as bytes) {
  * Decode a message from its JSON document: the half of `decode` after the bytes.
  * @param doc {json.Value} the document
  * @return {Msg} the message
- * @throws {Error} kind "proto" for an unknown variant or a missing or mistyped field
+ * @throws {Error} kind "proto" for an unknown variant, a missing or mistyped field, a
+ *     malformed nonce, or a wait out of range
  */
 export func fromJson(doc as json.Value) {
     if (json.typeOf($doc) == "string") {
@@ -198,6 +272,9 @@ export func fromJson(doc as json.Value) {
         fail("a message is an object with exactly one member");
     }
     def name as string init json.keys($doc)[0];
+    if (not lists.contains(VARIANTS, $name) or $name == "Heartbeat") {
+        fail("unknown message \"" + $name + "\"");
+    }
     def v as json.Value init json.get($doc, "/" + $name);
     if (json.typeOf($v) != "map") {
         fail($name + ": fields must be an object");
@@ -206,7 +283,7 @@ export func fromJson(doc as json.Value) {
         when "Challenge" {
             return Msg.Challenge{
                 protocol: intField($doc, $name, "protocol"),
-                nonce: strField($doc, $name, "nonce")
+                nonce: nonceField($doc, $name)
             };
         }
         when "Hello" {
@@ -215,6 +292,7 @@ export func fromJson(doc as json.Value) {
                 node: strField($doc, $name, "node"),
                 kinds: strListField($doc, $name, "kinds"),
                 slots: intField($doc, $name, "slots"),
+                nonce: nonceField($doc, $name),
                 proof: strField($doc, $name, "proof")
             };
         }
@@ -223,12 +301,14 @@ export func fromJson(doc as json.Value) {
                 protocol: intField($doc, $name, "protocol"),
                 nodeId: strField($doc, $name, "nodeId"),
                 slot: intField($doc, $name, "slot"),
+                nonce: nonceField($doc, $name),
                 proof: strField($doc, $name, "proof")
             };
         }
         when "Client" {
             return Msg.Client{
                 protocol: intField($doc, $name, "protocol"),
+                nonce: nonceField($doc, $name),
                 proof: strField($doc, $name, "proof")
             };
         }
@@ -236,7 +316,8 @@ export func fromJson(doc as json.Value) {
             return Msg.Welcome{
                 nodeId: strField($doc, $name, "nodeId"),
                 queues: strListField($doc, $name, "queues"),
-                heartbeatMs: intField($doc, $name, "heartbeatMs")
+                heartbeatMs: waitField($doc, $name, "heartbeatMs", 0),
+                proof: strField($doc, $name, "proof")
             };
         }
         when "Refused" { return Msg.Refused{reason: strField($doc, $name, "reason")}; }
@@ -257,7 +338,7 @@ export func fromJson(doc as json.Value) {
                 payload: valueField($doc, $name, "payload")
             };
         }
-        when "Idle" { return Msg.Idle{retryMs: intField($doc, $name, "retryMs")}; }
+        when "Idle" { return Msg.Idle{retryMs: waitField($doc, $name, "retryMs", 1)}; }
         when "Result" {
             return Msg.Result{
                 taskId: strField($doc, $name, "taskId"),
@@ -336,45 +417,167 @@ export func isAction(action as string) {
 # --- proof of the shared secret -------------------------------------------------
 
 /**
- * A fresh challenge nonce: 16 random bytes, hex.
+ * A fresh nonce: `NONCE_BYTES` random bytes, lowercase hex.
  * @return {string} the nonce
  */
 export func nonce() {
-    return encoding.toText("hex", crypto.randBytes(16));
+    return encoding.toText("hex", crypto.randBytes(NONCE_BYTES));
 }
 
 /**
- * The proof of knowing `secret` for this `nonce`; "" when there is no secret.
- * @param secret {string} the shared secret, "" for none
- * @param challenge {string} the nonce from `Challenge`
- * @return {string} hex HMAC-SHA256, or ""
+ * Whether `text` has the form of a nonce: `2 * NONCE_BYTES` lowercase hex digits.
+ * @param text {string} the candidate
+ * @return {bool} true when well-formed
  */
-export func proof(secret as string, challenge as string) {
-    if ($secret == "") {
-        return "";
+export func isNonce(text as string) {
+    if (len($text) != 2 * NONCE_BYTES) {
+        return false;
     }
-    def mac as bytes init hash.hmac(
-        "sha256",
-        encoding.encode("utf-8", $challenge),
-        encoding.encode("utf-8", $secret));
-    return encoding.toText("hex", $mac);
+    for (def c in strings.chars($text)) {
+        if (not strings.contains("0123456789abcdef", $c)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
- * Whether `given` proves knowledge of `secret` for this nonce, compared in constant
- * time. With no secret configured every proof is accepted.
+ * A peer's proof of knowing `secret` in this role on this connection; "" when there
+ * is no secret.
  * @param secret {string} the shared secret, "" for none
- * @param challenge {string} the nonce that was sent
+ * @param role {string} `ROLE_HELLO`, `ROLE_ATTACH` or `ROLE_CLIENT`
+ * @param masterNonce {string} the nonce from `Challenge`
+ * @param peerNonce {string} the peer's nonce from its opening
+ * @return {string} hex HMAC-SHA256 of `role|masterNonce|peerNonce`, or ""
+ */
+export func proof(secret as string, role as string, masterNonce as string, peerNonce as string) {
+    return mac($secret, $role + "|" + $masterNonce + "|" + $peerNonce);
+}
+
+/**
+ * The master's proof of knowing `secret`, sent in `Welcome`; "" when there is no
+ * secret. It differs from every peer proof, so a peer's proof cannot be replayed as
+ * the master's.
+ * @param secret {string} the shared secret, "" for none
+ * @param role {string} the role of the opening it answers
+ * @param masterNonce {string} the nonce from `Challenge`
+ * @param peerNonce {string} the peer's nonce from its opening
+ * @return {string} hex HMAC-SHA256 of `master|role|masterNonce|peerNonce`, or ""
+ */
+export func masterProof(
+    secret as string,
+    role as string,
+    masterNonce as string,
+    peerNonce as string) {
+    return mac($secret, "master|" + $role + "|" + $masterNonce + "|" + $peerNonce);
+}
+
+/**
+ * Whether a peer's `given` proof is right, compared in constant time. With no secret
+ * configured every proof is accepted.
+ * @param secret {string} the shared secret, "" for none
+ * @param role {string} the role of the opening
+ * @param masterNonce {string} the nonce that was sent
+ * @param peerNonce {string} the peer's nonce
  * @param given {string} the peer's proof
  * @return {bool} true when accepted
  */
-export func checkProof(secret as string, challenge as string, given as string) {
+export func checkProof(
+    secret as string,
+    role as string,
+    masterNonce as string,
+    peerNonce as string,
+    given as string) {
     if ($secret == "") {
         return true;
     }
-    return hash.equal(
-        encoding.encode("utf-8", proof($secret, $challenge)),
-        encoding.encode("utf-8", $given));
+    return same(proof($secret, $role, $masterNonce, $peerNonce), $given);
+}
+
+/**
+ * Whether the master's `Welcome.proof` is right, compared in constant time. With no
+ * secret configured every proof is accepted; with one, "" is refused.
+ * @param secret {string} the shared secret, "" for none
+ * @param role {string} the role of the opening
+ * @param masterNonce {string} the nonce from `Challenge`
+ * @param peerNonce {string} the peer's own nonce
+ * @param given {string} `Welcome.proof`
+ * @return {bool} true when accepted
+ */
+export func checkMasterProof(
+    secret as string,
+    role as string,
+    masterNonce as string,
+    peerNonce as string,
+    given as string) {
+    if ($secret == "") {
+        return true;
+    }
+    return same(masterProof($secret, $role, $masterNonce, $peerNonce), $given);
+}
+
+/**
+ * The role an opening proves.
+ * @param opening {Msg} `Hello`, `Attach` or `Client`
+ * @return {string} `ROLE_HELLO`, `ROLE_ATTACH` or `ROLE_CLIENT`
+ * @throws {Error} kind "proto" for any other message
+ */
+export func roleOf(opening as Msg) {
+    match ($opening) {
+        when Hello(h) { return ROLE_HELLO; }
+        when Attach(a) { return ROLE_ATTACH; }
+        when Client(c) { return ROLE_CLIENT; }
+        else { fail(name($opening) + " is no opening"); }
+    }
+}
+
+/**
+ * An opening with the peer's nonce and its proof filled in.
+ * @param opening {Msg} `Hello`, `Attach` or `Client`; its `nonce` and `proof` are replaced
+ * @param secret {string} the shared secret, "" for none
+ * @param masterNonce {string} the nonce from `Challenge`
+ * @param peerNonce {string} this peer's fresh nonce
+ * @return {Msg} the opening to send
+ * @throws {Error} kind "proto" for a message that is no opening
+ */
+export func sign(opening as Msg, secret as string, masterNonce as string, peerNonce as string) {
+    def p as string init proof($secret, roleOf($opening), $masterNonce, $peerNonce);
+    match ($opening) {
+        when Hello(h) {
+            return Msg.Hello{
+                protocol: $h.protocol,
+                node: $h.node,
+                kinds: $h.kinds,
+                slots: $h.slots,
+                nonce: $peerNonce,
+                proof: $p
+            };
+        }
+        when Attach(a) {
+            return Msg.Attach{
+                protocol: $a.protocol,
+                nodeId: $a.nodeId,
+                slot: $a.slot,
+                nonce: $peerNonce,
+                proof: $p
+            };
+        }
+        when Client(c) { return Msg.Client{protocol: $c.protocol, nonce: $peerNonce, proof: $p}; }
+        else { fail(name($opening) + " is no opening"); }
+    }
+}
+
+func mac(secret as string, message as string) {
+    if ($secret == "") {
+        return "";
+    }
+    return encoding.toText(
+        "hex",
+        hash.hmac("sha256", encoding.encode("utf-8", $message), encoding.encode("utf-8", $secret)));
+}
+
+func same(want as string, given as string) {
+    return hash.equal(encoding.encode("utf-8", $want), encoding.encode("utf-8", $given));
 }
 
 # --- helpers --------------------------------------------------------------------
@@ -418,6 +621,23 @@ func filesField(doc as json.Value, msg as string, name as string) {
 
 func pointerToken(key as string) {
     return strings.replace(strings.replace($key, "~", "~0"), "/", "~1");
+}
+
+func nonceField(doc as json.Value, msg as string) {
+    def n as string init strField($doc, $msg, "nonce");
+    if (not isNonce($n)) {
+        fail($msg + ": nonce must be {2 * NONCE_BYTES} lowercase hex digits");
+    }
+    return $n;
+}
+
+# A wait in milliseconds the master asks for: lowest..MAX_WAIT_MS.
+func waitField(doc as json.Value, msg as string, name as string, lowest as int) {
+    def ms as int init intField($doc, $msg, $name);
+    if ($ms < $lowest or $ms > MAX_WAIT_MS) {
+        fail($msg + ": " + $name + " must be {$lowest}..{MAX_WAIT_MS}");
+    }
+    return $ms;
 }
 
 func valueField(doc as json.Value, msg as string, name as string) {

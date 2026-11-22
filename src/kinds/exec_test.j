@@ -17,6 +17,13 @@ func makeExecDir() {
     script($dir, "echo.sh", '#!/bin/sh\necho "task $1 of $2 $3 $4"\n');
     script($dir, "fail.sh", '#!/bin/sh\necho "broken input" >&2\nexit 3\n');
     script($dir, "slow.sh", '#!/bin/sh\nsleep 5\n');
+    script($dir, "stubborn.sh", '#!/bin/sh\ntrap "" TERM\nsleep 30\n');
+    script($dir, "orphan.sh", '#!/bin/sh\nsleep 30 &\necho $! > "$3"\nwait\n');
+    script($dir, "env.sh", '#!/bin/sh\nenv | sort\npwd\n');
+    def zeros as string init "head -c {MAX_OUTPUT} /dev/zero";
+    def fewer as string init "head -c {MAX_OUTPUT - 1} /dev/zero";
+    script($dir, "wide.sh", '#!/bin/sh\n' + $fewer + ' | tr "\\0" a\nprintf "\\303\\251\\n"\n');
+    script($dir, "ctl.sh", '#!/bin/sh\n' + $zeros + ' | tr "\\0" "\\001"\n');
     os.setEnv(EXEC_DIR_ENV, $dir);
     return $dir;
 }
@@ -41,10 +48,36 @@ func beginWith(text as string) {
 }
 
 func runTask(script as string, timeoutMs as int) {
+    runArgs($script, $timeoutMs, []);
+}
+
+func runArgs(script as string, timeoutMs as int, args as list of string) {
     def p as json.Value init json.map({"index": 0, "count": 1, "timeoutMs": $timeoutMs});
     $p = json.set($p, "/script", $script);
-    $p = json.set($p, "/args", json.list());
-    work($p);
+    $p = json.set($p, "/args", json.list($args));
+    return kind.work(define(), $p).result;
+}
+
+func alive(pid as string) {
+    return os.run(["kill", "-0", $pid]).exitCode == 0;
+}
+
+func kindBegin(text as string) {
+    kind.begin(define(), opts($text));
+}
+
+func output(index as int, text as string) {
+    def r as json.Value init json.map({"index": $index, "ms": 1});
+    return json.set($r, "/stdout", $text);
+}
+
+# Results 1..n merged while task 0 never arrives.
+func mergeAroundAGap(n as int) {
+    def acc as json.Value init begin(opts('{"script": "a.sh", "tasks": "0"}')).acc;
+    for (def i in 1..$n + 1) {
+        $acc = merge($acc, $i, output($i, "x\n")).acc;
+    }
+    return $acc;
 }
 
 func testScriptNames() {
@@ -132,4 +165,70 @@ func testEndless() {
 
 func testDefinitionIsValid() {
     testing.assertEqual(kind.ref(kind.validate(define())), "exec@1.0.0");
+}
+
+func testTimeoutKillsAProgramThatIgnoresTerm() {
+    def dir as string init makeExecDir();
+    defer dropExecDir($dir);
+    def started as int init nowMs();
+    testing.assertThrowsArgs("runTask", ["stubborn.sh", 200], "timeout");
+    testing.assertTrue(nowMs() - $started < 200 + GRACE_MS + 3000);
+}
+
+func testTimeoutKillsTheProgramsChildren() {
+    def dir as string init makeExecDir();
+    defer dropExecDir($dir);
+    def pidFile as string init path.join($dir, "child.pid");
+    testing.assertThrowsArgs("runArgs", ["orphan.sh", 300, [$pidFile]], "timeout");
+    def pid as string init strings.trim(fs.readString($pidFile));
+    testing.assertFalse(alive($pid));
+}
+
+func testProgramsGetAMinimalEnvironmentInTheExecDirectory() {
+    def dir as string init makeExecDir();
+    defer dropExecDir($dir);
+    os.setEnv("DISTRIBUTED_TOKEN", "s3cret");
+    defer os.unsetEnv("DISTRIBUTED_TOKEN");
+    def out as string init json.asString(runArgs("env.sh", 0, []), "/stdout");
+    testing.assertFalse(strings.contains($out, "s3cret"));
+    testing.assertFalse(strings.contains($out, EXEC_DIR_ENV));
+    testing.assertTrue(strings.contains($out, "PATH="));
+    def lines as list of string init strings.split(strings.trim($out), "\n");
+    testing.assertEqual($lines[len($lines) - 1], fs.realpath($dir));
+    for (def line in $lines[..len($lines) - 1]) {
+        def name as string init $line[..strings.indexOf($line, "=")];
+        # sh sets PWD, SHLVL and _ itself.
+        testing.assertTrue(lists.contains(lists.concat(PASSED_ENV, ["PWD", "SHLVL", "_"]), $name));
+    }
+}
+
+func testOutputIsCutOnACharacterBoundary() {
+    def dir as string init makeExecDir();
+    defer dropExecDir($dir);
+    # MAX_OUTPUT - 1 bytes of "a", then a two-byte character across the cut.
+    def out as string init json.asString(runArgs("wide.sh", 0, []), "/stdout");
+    testing.assertEqual(encoding.lenBytes($out), MAX_OUTPUT - 1);
+    # The last ERROR_TAIL bytes of stderr start inside a character: it is skipped.
+    def stderr as bytes init encoding.encode("utf-8", "x" + strings.replicate("é", 300) + "z");
+    testing.assertEqual(tail($stderr), strings.replicate("é", 199) + "z");
+}
+
+func testOutputThatEncodesPastAFrameIsALimit() {
+    def dir as string init makeExecDir();
+    defer dropExecDir($dir);
+    # 1 MiB of control characters: 6 MiB once JSON-escaped.
+    testing.assertThrowsArgs("runTask", ["ctl.sh", 0], "limit");
+}
+
+func testWaitingResultsAreCapped() {
+    def acc as json.Value init mergeAroundAGap(kind.MAX_PENDING);
+    testing.assertEqual(json.length($acc, "/pending"), kind.MAX_PENDING);
+    testing.assertThrowsArgs("mergeAroundAGap", [kind.MAX_PENDING + 1], "limit");
+    def m as kind.Merged init merge($acc, 0, output(0, "x\n"));
+    testing.assertEqual(len($m.emit), 2 * (kind.MAX_PENDING + 1));
+    testing.assertEqual(json.asInt($m.acc, "/pendingBytes"), 0);
+}
+
+func testRefusesUnknownOptions() {
+    testing.assertThrowsArgs("kindBegin", ['{"script": "a.sh", "task": "3"}'], "value");
 }

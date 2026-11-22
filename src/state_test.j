@@ -17,6 +17,7 @@ use testing;
 use json;
 use math;
 use lists;
+use strings;
 
 # --- kinds ----------------------------------------------------------------------
 
@@ -69,6 +70,8 @@ func sumKind() {
     return kind.Kind{
         name: "sum",
         version: "1.0.0",
+        options: ["n"],
+        files: [],
         begin: sumBegin,
         plan: sumPlan,
         work: sumWork,
@@ -130,13 +133,24 @@ func refs() {
     return ["sum@1.0.0", "forever@1.0.0", "brittle@1.0.0"];
 }
 
-# Lease the next task for a node; "" when there is none.
+# Lease the next task to a node's first free slot, if it has one and there is a task.
 func leaseNext(s as State, nodeId as string, now as int) {
     def id as string init pick($s, $nodeId, 0);
-    if ($id != "") {
-        $s = grant($s, $id, $nodeId, 0, $now);
+    def slot as int init freeSlot($s, $nodeId);
+    if ($id != "" and $slot >= 0) {
+        $s = grant($s, $id, $nodeId, $slot, $now);
     }
     return $s;
+}
+
+# A node's first slot holding no task, or -1.
+func freeSlot(s as State, nodeId as string) {
+    for (def i in 0..node($s, $nodeId).slots) {
+        if (slotTask($s, $nodeId, $i) == "") {
+            return $i;
+        }
+    }
+    return -1;
 }
 
 # The task a node holds, assuming exactly one.
@@ -938,4 +952,290 @@ func testJobsTakeTurnsOnOneSlot() {
     testing.assertEqual(job($s, "j2").status, JobStatus.Finished);
     testing.assertEqual(job($s, "j3").status, JobStatus.Finished);
     testing.assertEqual(job($s, "j1").done, 2);
+}
+
+# --- aging counts waiting, not age ----------------------------------------------
+
+func testEndlessJobDoesNotStarveALaterJobOfItsPriority() {
+    # An endless job submitted eleven minutes before a short one of the same
+    # priority: served all along, it does not stay a level ahead, so the two take
+    # turns on the one slot.
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "forever", 0, json.map(), 0);
+    def t0 as int init 11 * 60000;
+    $s = submit($s, "sum", 0, spec(10), $t0);
+    def served as int init 0;
+    for (def i in 0..50) {
+        def now as int init $t0 + $i * 1000;
+        def id as string init pick($s, "n1", $now);
+        $s = grant($s, $id, "n1", 0, $now);
+        if (job($s, "j2").leased > 0) {
+            $served = $served + 1;
+        }
+        $s = complete($s, $id, "n1", resultOf($s, $id), 1, 1, $now);
+        $s = refill($s, $now);
+    }
+    testing.assertEqual($served, 1);
+    testing.assertEqual(job($s, "j2").status, JobStatus.Finished);
+}
+
+func testServingAJobResetsItsAging() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "forever", 0, json.map(), 0);
+    testing.assertEqual(level($s, "j1", 20 * 60000), 2);
+    $s = grant($s, "j1.0", "n1", 0, 20 * 60000);
+    testing.assertEqual(level($s, "j1", 20 * 60000), 0);
+    testing.assertEqual(level($s, "j1", 30 * 60000), 1);
+}
+
+func testAWaitingLowPriorityJobOvertakesAServedHigherOne() {
+    # An endless priority 1 job holds the slot; a priority 0 job submitted at once
+    # waits. After ten minutes of waiting it is level 1 and has nothing out, so it is
+    # served next; then it waits again.
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "forever", 1, json.map(), 0);
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    def servedAt as list of int;
+    for (def i in 0..25) {
+        def now as int init $i * 60000;
+        def id as string init pick($s, "n1", $now);
+        $s = grant($s, $id, "n1", 0, $now);
+        if (job($s, "j2").leased > 0) {
+            $servedAt[] = $i;
+        }
+        $s = complete($s, $id, "n1", resultOf($s, $id), 1, 1, $now);
+        $s = refill($s, $now);
+    }
+    testing.assertEqual($servedAt, [10, 20]);
+}
+
+# --- results out of range -------------------------------------------------------
+
+func leasedSum() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100000), 0);
+    $s = grant($s, "j1.0", "n1", 0, 1000);
+    return $s;
+}
+
+func completeWith(units as int, computeMs as int) {
+    def s as State init leasedSum();
+    $s = complete($s, "j1.0", "n1", resultOf($s, "j1.0"), $units, $computeMs, 2000);
+}
+
+func testOutOfRangeResultsAreRefused() {
+    def s as State init leasedSum();
+    testing.assertEqual(resultError($s, "j1.0", "n1", 10, 1000, 2000), "");
+    testing.assertEqual(resultError($s, "j1.0", "n1", 10, 1000 + CLOCK_SLACK_MS, 2000), "");
+    testing.assertContains(resultError($s, "j1.0", "n1", -1, 1, 2000), "units -1");
+    testing.assertContains(resultError($s, "j1.0", "n1", MAX_UNITS + 1, 1, 2000), "units");
+    testing.assertContains(resultError($s, "j1.0", "n1", 1, -1, 2000), "compute time -1");
+    testing.assertContains(
+        resultError($s, "j1.0", "n1", 1, 2000 + CLOCK_SLACK_MS, 2000),
+        "longer than the lease");
+    # Only the leaseholder's lease bounds the compute time; the range applies to all.
+    testing.assertEqual(resultError($s, "j1.0", "n2", 1, 600000, 2000), "");
+    testing.assertContains(
+        resultError($s, "j1.0", "n2", 1, MAX_COMPUTE_MS + 1, 2000),
+        "out of range");
+    testing.assertThrowsArgs("completeWith", [4000000000000000000, 1], "state");
+    testing.assertThrowsArgs("completeWith", [1, -9223372036854775807], "state");
+    testing.assertThrowsArgs("completeWith", [1, 5000], "state");
+}
+
+func testTheLargestResultsKeepSizingInRange() {
+    def s as State init leasedSum();
+    $s = complete($s, "j1.0", "n1", resultOf($s, "j1.0"), MAX_UNITS, 0, 1000);
+    $s = refill($s, 1001);
+    testing.assertEqual(unitBudget($s, "sum"), MAX_UNITS);
+    testing.assertEqual($s.stats["sum"].units, MAX_UNITS);
+}
+
+func testComputeTimeIsMeasuredUpToTheLeaseAge() {
+    def s as State init leasedSum();
+    $s = complete($s, "j1.0", "n1", resultOf($s, "j1.0"), 10, 1500, 2000);
+    testing.assertEqual($s.stats["sum"].computeMs, 1000);
+    testing.assertEqual($s.stats["sum"].overheadMs, 0);
+}
+
+func testStatTotalsStopAtTheCap() {
+    def s as State init leasedSum();
+    $s.stats["sum"].units = STAT_CAP - 5;
+    $s = complete($s, "j1.0", "n1", resultOf($s, "j1.0"), MAX_UNITS, 10, 1100);
+    testing.assertEqual($s.stats["sum"].units, STAT_CAP);
+}
+
+func testRestoreRejectsMeasurementsOutOfRange() {
+    def s as State init fresh();
+    $s.stats["sum"].computeMs = -5;
+    testing.assertThrowsArgs("restoreText", [json.encode(snapshot($s))], "state");
+}
+
+# --- one lease per slot ---------------------------------------------------------
+
+func grantTo(slot as int) {
+    def s as State init fresh();
+    $s = register($s, "w", refs(), 2, 0);
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    $s = grant($s, "j1.0", "n1", 0, 0);
+    $s = grant($s, "j1.1", "n1", $slot, 0);
+}
+
+func testOneLeasePerSlot() {
+    # Slot 0 holds a task: a second grant to it is refused, and so is a slot the node
+    # does not have.
+    testing.assertThrowsArgs("grantTo", [0], "state");
+    testing.assertThrowsArgs("grantTo", [2], "state");
+    testing.assertThrowsArgs("grantTo", [-1], "state");
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    for (def i in 0..20) {
+        $s = leaseNext($s, "n1", 1);
+        $s = refill($s, 1);
+    }
+    testing.assertEqual(node($s, "n1").leased, 1);
+    testing.assertEqual(job($s, "j1").leased, 1);
+    testing.assertEqual(slotTask($s, "n1", 0), "j1.0");
+    # The slot is free again once its task is done.
+    $s = complete($s, "j1.0", "n1", resultOf($s, "j1.0"), 1, 1, 2);
+    testing.assertEqual(slotTask($s, "n1", 0), "");
+    $s = leaseNext($s, "n1", 3);
+    testing.assertEqual(slotTask($s, "n1", 0), "j1.1");
+}
+
+func testHeartbeatRenewsOnlyTheNodesOwnLeases() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = register($s, "w2", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = leaseNext($s, "n2", 0);
+    $s = heartbeat($s, "n1", 5000);
+    testing.assertEqual(openTask($s, slotTask($s, "n1", 0)).deadlineMs, 5000 + defaults().leaseMs);
+    testing.assertEqual(openTask($s, slotTask($s, "n2", 0)).deadlineMs, defaults().leaseMs);
+}
+
+# --- bounded memory -------------------------------------------------------------
+
+func bounded() {
+    def l as Limits init defaults();
+    $l.maxOpenJobs = 3;
+    $l.keepEndedJobs = 2;
+    $l.keepGoneNodes = 1;
+    return create($l, kind.registry([sumKind(), foreverKind(), brittleKind()]));
+}
+
+func submitPastTheCap() {
+    def s as State init bounded();
+    for (def i in 0..4) {
+        $s = submit($s, "forever", 0, json.map(), 0);
+    }
+}
+
+func testSubmitPastMaxOpenJobsIsALimit() {
+    testing.assertThrows("submitPastTheCap", "limit");
+    # Ended jobs do not count.
+    def s as State init bounded();
+    for (def i in 0..3) {
+        $s = submit($s, "forever", 0, json.map(), 0);
+    }
+    testing.assertEqual(openJobCount($s), 3);
+    $s = cancel($s, "j1", 1);
+    $s = submit($s, "forever", 0, json.map(), 2);
+    testing.assertEqual(openJobCount($s), 3);
+}
+
+func testForgetKeepsTheNewestEndedJobsAndGoneNodes() {
+    def s as State init bounded();
+    for (def i in 0..3) {
+        $s = register($s, "w{$i}", refs(), 1, 0);
+    }
+    for (def i in 0..3) {
+        $s = submit($s, "forever", 0, json.map(), 0);
+        $s = cancel($s, nextJobIdBefore($s), 1);
+    }
+    $s = submit($s, "forever", 0, json.map(), 2);
+    $s = leaseNext($s, "n3", 3);
+    $s = control($s, "n1", "leave", 4);
+    $s = control($s, "n2", "leave", 4);
+    $s = forget($s);
+    testing.assertEqual($s.jobOrder, ["j2", "j3", "j4"]);
+    testing.assertEqual($s.nodeOrder, ["n2", "n3"]);
+    testing.assertEqual(slotTask($s, "n3", 0), "j4.0");
+    # Nothing more to forget: the state is unchanged.
+    $s = forget($s);
+    testing.assertEqual($s.jobOrder, ["j2", "j3", "j4"]);
+    testing.assertEqual(nextJobId($s), "j5");
+    testing.assertEqual(json.length(snapshot($s), "/jobs"), 3);
+}
+
+func testForgetKeepsAJobWhoseOutputIsNotWritten() {
+    def s as State init bounded();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(10), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = complete($s, "j1.0", "n1", resultOf($s, "j1.0"), 1, 1, 1);
+    for (def i in 0..3) {
+        $s = submit($s, "forever", 0, json.map(), 2);
+        $s = cancel($s, nextJobIdBefore($s), 3);
+    }
+    testing.assertEqual(job($s, "j1").status, JobStatus.Finished);
+    testing.assertEqual(outbox($s, "j1"), "0;");
+    # Four ended, two kept: j1 is the oldest but its output is pending, so j2 and j3
+    # go.
+    $s = forget($s);
+    testing.assertEqual($s.jobOrder, ["j1", "j4"]);
+    $s = markWritten($s, "j1", 2);
+    $s = submit($s, "forever", 0, json.map(), 4);
+    $s = cancel($s, "j5", 5);
+    $s = forget($s);
+    testing.assertEqual($s.jobOrder, ["j4", "j5"]);
+}
+
+# The id `submit` gave last.
+func nextJobIdBefore(s as State) {
+    def n as int init $s.nextJob;
+    return "j{$n}";
+}
+
+func registerNamed(name as string) {
+    register(fresh(), $name, refs(), 1, 0);
+}
+
+func testRegisterRefusesBadNames() {
+    testing.assertThrowsArgs("registerNamed", [""], "state");
+    testing.assertThrowsArgs("registerNamed", [strings.replicate("x", MAX_NODE_NAME + 1)], "state");
+    def s as State init register(fresh(), strings.replicate("x", MAX_NODE_NAME), refs(), 1, 0);
+    testing.assertEqual(len(node($s, "n1").name), MAX_NODE_NAME);
+}
+
+# --- a busy master is not a silent node -----------------------------------------
+
+func testBusyTimeIsNotSilence() {
+    # The master was busy for 9 s, its heartbeats unread: at 12 s the node has been
+    # silent for 3 s of the master's attention, not 12, and its lease holds.
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = excuse($s, 9000, 9000);
+    $s = expire($s, 12000);
+    testing.assertEqual(node($s, "n1").status, NodeStatus.Active);
+    testing.assertEqual(openTask($s, "j1.0").status, TaskStatus.Leased);
+    testing.assertEqual($s.retries, 0);
+    # Silence after that counts as before.
+    $s = expire($s, 9000 + defaults().nodeTimeoutMs + 1);
+    testing.assertEqual(node($s, "n1").status, NodeStatus.Gone);
+}
+
+func testExcuseNeverMovesALastSignPastNow() {
+    def s as State init register(fresh(), "w1", refs(), 1, 0);
+    $s = heartbeat($s, "n1", 100);
+    $s = excuse($s, 500, 300);
+    testing.assertEqual(node($s, "n1").lastSeenMs, 300);
 }

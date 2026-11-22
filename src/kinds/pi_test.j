@@ -198,3 +198,34 @@ func testEndlessLocalRunNeedsMaxTasks() {
 func testDefinitionIsValid() {
     testing.assertEqual(kind.ref(kind.validate(define())), "pi@1.0.0");
 }
+
+# Blocks after a gap at position 0 that never fills: the job fails once more than
+# kind.MAX_PENDING wait.
+func mergeAroundAGap(blocks as int) {
+    def acc as json.Value init begin(opts('{"start": 0}')).acc;
+    for (def i in 1..$blocks + 1) {
+        $acc = merge($acc, $i, block($i * 6, "ABCDEF")).acc;
+    }
+    return $acc;
+}
+
+func testWaitingBlocksAreCapped() {
+    def acc as json.Value init mergeAroundAGap(kind.MAX_PENDING);
+    testing.assertEqual(
+        progress($acc),
+        "0 hex digits from position 0, {kind.MAX_PENDING} blocks waiting");
+    testing.assertThrowsArgs("mergeAroundAGap", [kind.MAX_PENDING + 1], "limit");
+    # Filling the gap releases them all.
+    def m as kind.Merged init merge($acc, 0, block(0, "012345"));
+    testing.assertEqual(len($m.emit), 6 * (kind.MAX_PENDING + 1));
+    testing.assertEqual(json.length($m.acc, "/pending"), 0);
+    testing.assertEqual(json.asInt($m.acc, "/pendingBytes"), 0);
+}
+
+func testRefusesUnknownOptions() {
+    testing.assertThrowsArgs("kindBegin", ['{"digit": "100"}'], "value");
+}
+
+func kindBegin(text as string) {
+    kind.begin(define(), opts($text));
+}

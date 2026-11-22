@@ -20,6 +20,7 @@
  *     jobs/<id>/output.txt    the job's output text, appended as it is produced
  *     jobs/<id>/result.json   the job's final result
  *     jobs/<id>/input/        files a job reads (uploaded with the job)
+ *     stale/<ms>/<id>/        job directories `recover` found but no job owns
  *
  * **The master's memory is authoritative; the store is its record.** The master
  * saves a snapshot when something changed, at most every few hundred milliseconds
@@ -28,11 +29,18 @@
  *     $s = store.flush($b, $s);                         # pending output to the files
  *     $b = store.save($b, state.snapshot($s), $now);    # then the snapshot
  *
- * so a snapshot never claims output the files do not have. The files may have
- * more (a crash between the two steps); `recover` cuts each output file back to
- * the length its snapshot recorded, and the tasks whose results were lost run
- * again. Large data never goes into the snapshot: inputs, outputs and results are
- * files.
+ * so a snapshot never claims output the files do not have: output and result files
+ * are fsynced before the snapshot is written. The files may have more (a crash
+ * between the two steps); `recover` cuts each output file back to the length its
+ * snapshot recorded, and the tasks whose results were lost run again. An output
+ * file shorter than recorded (lost on a disk that does not keep its writes) fails
+ * that job, not the master. Large data never goes into the snapshot: inputs,
+ * outputs and results are files.
+ *
+ * **Job directories are never reused.** At `recover`, a directory under `jobs/` whose
+ * id the state has not issued yet (left from a submission lost in a crash, or from
+ * an earlier state file that was removed) is moved to `stale/<time>/<id>`, so a new
+ * job with that id starts empty.
  *
  * A backend is a value (the flat one carries the state file's version for
  * flatdb's conflict check): thread it, `$b = store.save($b, ...)`.
@@ -45,6 +53,7 @@ use fs;
 use json;
 use path;
 use strings;
+use convert;
 use encoding;
 
 import "flatdb.j";
@@ -75,6 +84,11 @@ export def const RESULT_FILE as string init "result.json";
  * A job's input directory.
  */
 export def const INPUT_DIR as string init "input";
+
+/**
+ * Where `recover` moves job directories no job owns.
+ */
+export def const STALE_DIR as string init "stale";
 
 /**
  * Where the master's records live.
@@ -235,7 +249,11 @@ export func appendOutput(b as Backend, jobId as string, text as string) {
     match ($b) {
         when Flat(f) {
             fs.mkdirAll(jobDir($f.dir, $jobId));
-            fs.appendString(path.join(jobDir($f.dir, $jobId), OUTPUT_FILE), $text);
+            def p as string init path.join(jobDir($f.dir, $jobId), OUTPUT_FILE);
+            def out as fs.File init fs.open($p, "append");
+            defer fs.close($out);
+            fs.writeString($out, $text);
+            fs.sync($out);
         }
         when Redis(r) { notYet($r.address); }
     }
@@ -398,7 +416,10 @@ export func flush(b as Backend, s as state.State) {
 
 /**
  * The state to start with: restored from the saved snapshot, output files cut back
- * to what it recorded; or a fresh state on a first start.
+ * to what it recorded; or a fresh state on a first start. Either way, job
+ * directories with ids the state has not issued are moved to `STALE_DIR`. A job
+ * whose output file is shorter than recorded fails (an open one) or keeps its
+ * status (an ended one), its recorded size set to what is there.
  * @param b {Backend} the backend
  * @param limits {state.Limits} the tunables
  * @param kinds {map of string to kind.Kind} the kinds of this build
@@ -412,15 +433,46 @@ export func recover(
     kinds as map of string to kind.Kind,
     now as int) {
     def found as Loaded init load($b);
-    if (not $found.found) {
-        def fresh as state.State init state.create($limits, $kinds);
-        return $fresh;
+    def s as state.State;
+    if ($found.found) {
+        $s = state.restore($limits, $kinds, $found.snapshot, $now);
+    } else {
+        $s = state.create($limits, $kinds);
     }
-    def s as state.State init state.restore($limits, $kinds, $found.snapshot, $now);
+    moveStale($b, $s.nextJob, $now);
     for (def id in $s.jobOrder) {
-        truncateOutput($b, $id, $s.jobs[$id].outputBytes);
+        def have as int init outputSize($b, $id);
+        if ($have < $s.jobs[$id].outputBytes) {
+            def reason as string init "output lost: {$have} bytes on disk, " +
+                "{$s.jobs[$id].outputBytes} recorded";
+            if (state.isOpen($s.jobs[$id])) {
+                $s = state.cancel($s, $id, $now);
+                $s.jobs[$id].status = state.JobStatus.Failed;
+                $s.jobs[$id].error = $reason;
+            }
+            $s.jobs[$id].outputBytes = $have;
+        } else {
+            truncateOutput($b, $id, $s.jobs[$id].outputBytes);
+        }
     }
     return $s;
+}
+
+# Move the job directories with an id above `issued` (no job has it yet) aside.
+func moveStale(b as Backend, issued as int, now as int) {
+    match ($b) {
+        when Flat(f) {
+            def jobs as string init path.join($f.dir, JOBS_DIR);
+            for (def name in fs.list($jobs)) {
+                if (isJobId($name) and convert.toInt($name[1..]) > $issued) {
+                    def to2 as string init path.join($f.dir, STALE_DIR, "{$now}");
+                    fs.mkdirAll($to2);
+                    fs.rename(path.join($jobs, $name), path.join($to2, $name));
+                }
+            }
+        }
+        when Redis(r) { notYet($r.address); }
+    }
 }
 
 # --- pacing ---------------------------------------------------------------------
@@ -482,16 +534,24 @@ func notYet(address as string) {
 # A job's directory. Job ids come from the state ("j" and digits); anything else is
 # refused, so an id can never name a path outside the data directory.
 func jobDir(dir as string, jobId as string) {
-    if (not strings.startsWith($jobId, "j") or len($jobId) < 2 or
-        strings.trimSet($jobId[1..], "0123456789") != "") {
+    if (not isJobId($jobId)) {
         fail("invalid job id \"" + $jobId + "\"");
     }
     return path.join($dir, JOBS_DIR, $jobId);
 }
 
-# Replace a file in one step: write beside it, then rename over it.
+func isJobId(s as string) {
+    return strings.startsWith($s, "j") and len($s) >= 2 and len($s) <= 19 and
+        strings.trimSet($s[1..], "0123456789") == "";
+}
+
+# Replace a file in one step: write beside it, fsync, then rename over it. (The
+# directory entry is not fsynced: the fs library has no handle on a directory.)
 func writeAtomic(p as string, data as bytes) {
     def tmp as string init $p + ".tmp";
-    fs.writeBytes($tmp, $data);
+    def f as fs.File init fs.open($tmp, "write");
+    fs.writeBytes($f, $data);
+    fs.sync($f);
+    fs.close($f);
     fs.rename($tmp, $p);
 }

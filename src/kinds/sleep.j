@@ -10,7 +10,7 @@
  * **Options** (`distributed submit sleep -o seconds=5 -o tasks=20`):
  *
  *     seconds  how long each task sleeps (default 1)
- *     ms       the same in milliseconds, for finer steps; overrides seconds
+ *     ms       the same in milliseconds, for finer steps; not with seconds
  *     tasks    how many tasks; 0 is endless (default 10)
  *
  * Every task takes the time asked, however fast the worker is, so the master's
@@ -42,6 +42,8 @@ export func define() {
     return kind.Kind{
         name: "sleep",
         version: "1.0.0",
+        options: ["seconds", "ms", "tasks"],
+        files: [],
         begin: begin,
         plan: plan,
         work: work,
@@ -52,8 +54,16 @@ export func define() {
 }
 
 func begin(spec as json.Value) {
-    def ms as int init kind.optionInt($spec, "seconds", 1) * 1000;
-    $ms = kind.optionInt($spec, "ms", $ms);
+    if (kind.hasOption($spec, "seconds") and kind.hasOption($spec, "ms")) {
+        throw Error{kind: "value", message: "sleep: give seconds or ms, not both"};
+    }
+    # Range-check seconds before multiplying: a huge value must be "value", not an
+    # overflow.
+    def seconds as int init kind.optionInt($spec, "seconds", 1);
+    if ($seconds < 0 or $seconds > MAX_MS // 1000) {
+        throw Error{kind: "value", message: "sleep: a task sleeps 0 to {MAX_MS} ms"};
+    }
+    def ms as int init kind.optionInt($spec, "ms", $seconds * 1000);
     def tasks as int init kind.optionInt($spec, "tasks", 10);
     if ($ms < 0 or $ms > MAX_MS) {
         throw Error{kind: "value", message: "sleep: a task sleeps 0 to {MAX_MS} ms"};

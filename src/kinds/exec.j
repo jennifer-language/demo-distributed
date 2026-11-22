@@ -25,9 +25,20 @@
  * standard input. A run that exits with a status other than 0, or times out, fails
  * the task (the end of its stderr is in the error); the master tries a failed task
  * again, up to three times. Each task's standard output, its first `MAX_OUTPUT`
- * bytes, goes to the job's output file, in task order. Tasks are fixed-size: the
- * master's size budget does not apply; a task reports its run time in milliseconds
- * as its units.
+ * bytes (cut back to a whole UTF-8 character), goes to the job's output file, in
+ * task order. Tasks are fixed-size: the master's size budget does not apply; a task
+ * reports its run time in milliseconds as its units.
+ *
+ * **How a program runs.** In its own session and process group (`setsid`), in the
+ * exec directory, with only `PATH`, `HOME` and `LANG` of the worker's environment
+ * (`env -i`; `PATH` defaults to `DEFAULT_PATH`): the worker's token and other
+ * variables never reach it. At its timeout the whole group gets SIGTERM, after
+ * `GRACE_MS` SIGKILL; children it started go with it, and after every run any that
+ * are left in the group are killed. Needs `setsid` (util-linux) and GNU `env`
+ * (coreutils 8.28 or later, for `-C`) on the worker.
+ *
+ * At most `kind.MAX_PENDING` results (`kind.MAX_PENDING_BYTES` of output) wait for an
+ * earlier task; one more fails the job with `"limit"`.
  * @module exec
  * @author mplx <jennifer@mplx.dev>
  * @license LGPL-3.0-only
@@ -36,7 +47,6 @@
 use fs;
 use os;
 use json;
-use maps;
 use math;
 use path;
 use time;
@@ -61,8 +71,26 @@ export def const MAX_OUTPUT as int init 1_048_576;
  */
 export def const MAX_TIMEOUT_S as int init 86400;
 
+/**
+ * How long a timed-out program has between SIGTERM and SIGKILL, in milliseconds.
+ */
+export def const GRACE_MS as int init 2000;
+
+/**
+ * The variables a program gets from the worker's environment, when set.
+ */
+export def const PASSED_ENV as list of string init ["PATH", "HOME", "LANG"];
+
+/**
+ * A program's `PATH` when the worker has none.
+ */
+export def const DEFAULT_PATH as string init "/usr/local/bin:/usr/bin:/bin";
+
 # Bytes of stderr quoted in a failure.
 def const ERROR_TAIL as int init 400;
+
+# How long to wait for a killed process group to go.
+def const KILL_WAIT_MS as int init 5000;
 
 # The most tasks one plan call hands out.
 def const BATCH as int init 8;
@@ -78,6 +106,8 @@ export func define() {
     return kind.Kind{
         name: "exec",
         version: "1.0.0",
+        options: ["script", "tasks", "args", "timeout"],
+        files: [],
         begin: begin,
         plan: plan,
         work: work,
@@ -144,7 +174,13 @@ func begin(spec as json.Value) {
         $cursor,
         "/args",
         json.list(splitArgs(kind.optionString($spec, "args", ""))));
-    def acc as json.Value init json.map({"tasks": $tasks, "done": 0, "next": 0, "ms": 0});
+    def acc as json.Value init json.map({
+        "tasks": $tasks,
+        "done": 0,
+        "next": 0,
+        "ms": 0,
+        "pendingBytes": 0
+    });
     $acc = json.set($acc, "/pending", json.map());
     return kind.Begun{acc: $acc, cursor: $cursor};
 }
@@ -200,7 +236,10 @@ func work(payload as json.Value) {
         $argv[] = $a;
     }
     def started as int init nowMs();
-    def r as os.BytesResult init runFor($argv, json.asInt($payload, "/timeoutMs"));
+    def r as os.BytesResult init runFor(
+        $script,
+        command($dir, $argv),
+        json.asInt($payload, "/timeoutMs"));
     def ms as int init nowMs() - $started;
     if ($r.exitCode != 0) {
         throw Error{
@@ -210,7 +249,7 @@ func work(payload as json.Value) {
     }
     def out as bytes init $r.stdout;
     if (len($out) > MAX_OUTPUT) {
-        $out = $out[..MAX_OUTPUT];
+        $out = $out[..runeStart($out, MAX_OUTPUT)];
     }
     def result as json.Value init json.map({"index": $index, "ms": $ms});
     $result = json.set($result, "/stdout", text($out));
@@ -218,24 +257,37 @@ func work(payload as json.Value) {
 }
 
 # Output is released in task order: a result that arrives ahead of its turn waits in
-# `pending` (keyed by index) until the ones before it are in.
+# `pending` (keyed by index) until the ones before it are in. Changed in place, so a
+# merge costs what its own output does, not what is waiting.
 func merge(acc as json.Value, index as int, result as json.Value) {
+    def stdout as string init json.asString($result, "/stdout");
+    def waiting as int init json.asInt($acc, "/pendingBytes") + encoding.lenBytes($stdout);
+    def out as json.Value init json.set(
+        $acc,
+        "/pending/" + convert.toString(json.asInt($result, "/index")),
+        $stdout);
     def next as int init json.asInt($acc, "/next");
-    def pending as map of string to string;
-    for (def k in json.keys($acc, "/pending")) {
-        $pending[$k] = json.asString($acc, "/pending/" + $k);
-    }
-    $pending[convert.toString(json.asInt($result, "/index"))] = json.asString($result, "/stdout");
     def emitted as list of string;
-    while (maps.has($pending, convert.toString($next))) {
-        $emitted[] = $pending[convert.toString($next)];
-        $pending = maps.without($pending, [convert.toString($next)]);
+    def ptr as string init "/pending/" + convert.toString($next);
+    while (json.has($out, $ptr)) {
+        def text as string init json.asString($out, $ptr);
+        $out = json.remove($out, $ptr);
+        $emitted[] = $text;
+        $waiting = $waiting - encoding.lenBytes($text);
         $next = $next + 1;
+        $ptr = "/pending/" + convert.toString($next);
     }
-    def out as json.Value init json.set($acc, "/done", json.asInt($acc, "/done") + 1);
+    def results as int init json.length($out, "/pending");
+    if ($results > kind.MAX_PENDING or $waiting > kind.MAX_PENDING_BYTES) {
+        throw Error{
+            kind: "limit",
+            message: "exec: {$results} results ({$waiting} bytes) wait for task {$next}"
+        };
+    }
+    $out = json.set($out, "/done", json.asInt($acc, "/done") + 1);
     $out = json.set($out, "/ms", json.asInt($acc, "/ms") + json.asInt($result, "/ms"));
     $out = json.set($out, "/next", $next);
-    $out = json.set($out, "/pending", json.map($pending));
+    $out = json.set($out, "/pendingBytes", $waiting);
     return kind.Merged{acc: $out, emit: strings.join($emitted, "")};
 }
 
@@ -254,31 +306,92 @@ func progress(acc as json.Value) {
 
 # --- helpers --------------------------------------------------------------------
 
-# Run argv, waiting at most timeoutMs (0: no limit); a run past it is stopped.
-func runFor(argv as list of string, timeoutMs as int) {
-    def p as os.Process init os.spawn($argv);
-    if ($timeoutMs == 0) {
-        return os.waitBytes($p);
+# The command line that runs argv in a session and process group of its own, in
+# `dir`, with only the PASSED_ENV variables. setsid execs in place (a spawned child
+# is no group leader), so the process's pid is also its group's id.
+func command(dir as string, argv as list of string) {
+    def out as list of string init ["setsid", "env", "-i", "-C", $dir];
+    for (def name in PASSED_ENV) {
+        if (os.hasEnv($name)) {
+            $out[] = $name + "=" + os.getEnv($name);
+        } elseif ($name == "PATH") {
+            $out[] = "PATH=" + DEFAULT_PATH;
+        }
     }
+    for (def a in $argv) {
+        $out[] = $a;
+    }
+    return $out;
+}
+
+# Run a command, waiting at most timeoutMs (0: no limit). A run past it, or a wait
+# that fails, stops the process group; so does the end of every run, for children
+# left behind.
+func runFor(script as string, cmd as list of string, timeoutMs as int) {
+    def p as os.Process init os.spawn($cmd);
     def r as os.BytesResult;
     def late as bool init false;
     try {
-        $r = os.waitBytesTimeout($p, $timeoutMs);
+        if ($timeoutMs == 0) {
+            $r = os.waitBytes($p);
+        } else {
+            $r = os.waitBytesTimeout($p, $timeoutMs);
+        }
     } catch (e) {
         if ($e.kind != "timeout") {
+            stop($p);
             throw $e;
         }
         $late = true;
     }
     if ($late) {
-        os.kill($p);
-        os.waitBytes($p);
+        def gone as bool init stop($p);
+        def note as string init "";
+        if (not $gone) {
+            $note = "; a process of it is still running";
+        }
         throw Error{
             kind: "timeout",
-            message: "exec: " + $argv[0] + " ran past its {$timeoutMs} ms timeout"
+            message: "exec: " + $script + " ran past its {$timeoutMs} ms timeout" + $note
         };
     }
+    signalGroup($p, "KILL");
+    os.release($p);
     return $r;
+}
+
+# Stop a process group: SIGTERM, GRACE_MS to go, then SIGKILL; then SIGKILL again for
+# what the leader left behind. Whether the process is gone (its handle released).
+func stop(p as os.Process) {
+    signalGroup($p, "TERM");
+    if (not exited($p, GRACE_MS)) {
+        signalGroup($p, "KILL");
+    }
+    def gone as bool init exited($p, KILL_WAIT_MS);
+    signalGroup($p, "KILL");
+    if ($gone) {
+        os.release($p);
+    }
+    return $gone;
+}
+
+# Whether the process ends (and its output pipes close) within ms.
+func exited(p as os.Process, ms as int) {
+    def done as bool init true;
+    try {
+        os.waitBytesTimeout($p, $ms);
+    } catch (e) {
+        if ($e.kind != "timeout") {
+            throw $e;
+        }
+        $done = false;
+    }
+    return $done;
+}
+
+# Send a signal to the process group led by p. A group already gone is no error.
+func signalGroup(p as os.Process, signal as string) {
+    os.run(["kill", "-s", $signal, "--", "-{$p.pid}"]);
 }
 
 func splitArgs(text as string) {
@@ -309,6 +422,9 @@ func text(b as bytes) {
 
 func tail(b as bytes) {
     def start as int init math.max(0, len($b) - ERROR_TAIL);
+    while ($start < len($b) and $b[$start] & 0xC0 == 0x80) {
+        $start = $start + 1;
+    }
     def s as string init "";
     try {
         $s = strings.trim(encoding.decode("utf-8", $b[$start..]));
@@ -316,6 +432,16 @@ func tail(b as bytes) {
         $s = "(stderr is not UTF-8)";
     }
     return $s;
+}
+
+# The largest position <= at that starts a UTF-8 character: where a cut keeps whole
+# characters.
+func runeStart(b as bytes, at as int) {
+    def i as int init $at;
+    while ($i > 0 and $i < len($b) and $b[$i] & 0xC0 == 0x80) {
+        $i = $i - 1;
+    }
+    return $i;
 }
 
 func nowMs() {

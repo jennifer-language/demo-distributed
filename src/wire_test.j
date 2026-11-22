@@ -108,3 +108,33 @@ func testSendRespectsTheCap() {
     closeQuietly($c);
     task.wait($peer);
 }
+
+# Accept one connection, read one message and never answer.
+func silentPeer(l as net.Listener) {
+    return spawn {
+        def c as net.Conn init net.accept($l);
+        try {
+            receive($c, proto.MAX_FRAME);
+            receive($c, proto.MAX_FRAME);
+        } catch (e) {
+            closeQuietly($c);
+            return true;
+        }
+        closeQuietly($c);
+        return true;
+    };
+}
+
+func askSilent(waitMs as int) {
+    def l as net.Listener init net.listen("127.0.0.1:0");
+    defer net.close($l);
+    def peer as task of bool init silentPeer($l);
+    def c as net.Conn init net.connect(net.address($l));
+    defer task.wait($peer);
+    defer closeQuietly($c);
+    request($c, proto.Msg.Heartbeat, proto.MAX_FRAME, $waitMs);
+}
+
+func testRequestGivesUpOnASilentPeer() {
+    testing.assertThrowsArgs("askSilent", [200], "timeout");
+}

@@ -84,16 +84,20 @@ export def const OPENING_MS as int init 10000;
 export def const ANSWER_MS as int init 30000;
 
 /**
- * A request to the actor. Every variant with a `reply` gets exactly one answer.
+ * A request to the actor. Every variant with a `reply` gets exactly one answer. A
+ * slot's events carry `conn`, the id of the connection they came on: once the slot
+ * attaches again, events from its former connection are stale and ignored.
  */
 export def enum Event {
     Register{name as string, refs as list of string, slots as int, reply as channel of proto.Msg},
-    Attach{nodeId as string, slot as int, reply as channel of proto.Msg},
+    Attach{nodeId as string, slot as int, conn as int, reply as channel of proto.Msg},
     Beat{nodeId as string, reply as channel of proto.Msg},
     Command{nodeId as string, action as string, fromWorker as bool, reply as channel of proto.Msg},
-    Lease{nodeId as string, slot as int, reply as channel of proto.Msg},
+    Lease{nodeId as string, slot as int, conn as int, reply as channel of proto.Msg},
     Result{
         nodeId as string,
+        slot as int,
+        conn as int,
         taskId as string,
         result as json.Value,
         units as int,
@@ -102,6 +106,8 @@ export def enum Event {
     },
     Failure{
         nodeId as string,
+        slot as int,
+        conn as int,
         taskId as string,
         errorKind as string,
         message as string,
@@ -115,7 +121,7 @@ export def enum Event {
         reply as channel of proto.Msg
     },
     Query{jobId as string, reply as channel of proto.Msg},
-    SlotLost{nodeId as string, slot as int},
+    SlotLost{nodeId as string, slot as int, conn as int},
     NodeLost{nodeId as string},
     Cancel{jobId as string, reply as channel of proto.Msg},
     Clear{reply as channel of proto.Msg},
@@ -163,7 +169,7 @@ export func main(c as config.MasterConfig) {
         fs.mkdirAll($c.dataDir);
         $lg = log.toFile("text", "info", path.join($c.dataDir, LOG_FILE));
     }
-    def m as Master init start($c, $limits);
+    def m as Master init startLogged($c, $limits, $lg);
     log.info(
         $lg,
         "master listening",
@@ -173,23 +179,23 @@ export func main(c as config.MasterConfig) {
     if (not $screenOn) {
         return run($m, $c, $limits, kinds.registry(), $lg, headless());
     }
+    def code as int init runOnScreen($m, $c, $limits, $lg);
+    io.printf("%s master stopped; its log is %s\n", release.NAME, path.join($c.dataDir, LOG_FILE));
+    return $code;
+}
+
+# `run` with the screen up. The terminal (raw mode, alternate screen, cursor) is
+# restored however `run` ends, a throw included.
+func runOnScreen(m as Master, c as config.MasterConfig, limits as state.Limits, lg as log.Logger) {
     def terminal as term.State init screen.begin();
+    defer screen.end($terminal);
     def info as tui.Info init tui.Info{
         address: $m.address,
         dataDir: $c.dataDir,
         startedMs: now(),
         nowMs: now()
     };
-    def code as int init run(
-        $m,
-        $c,
-        $limits,
-        kinds.registry(),
-        $lg,
-        display(screen.startInput(), $info));
-    screen.end($terminal);
-    io.printf("%s master stopped; its log is %s\n", release.NAME, path.join($c.dataDir, LOG_FILE));
-    return $code;
+    return run($m, $c, $limits, kinds.registry(), $lg, display(screen.startInput(), $info));
 }
 
 /**
@@ -200,6 +206,19 @@ export func main(c as config.MasterConfig) {
  * @throws {Error} a `net` error when a port cannot be bound
  */
 export func start(c as config.MasterConfig, limits as state.Limits) {
+    return startLogged($c, $limits, log.toStderr("text", "warn"));
+}
+
+/**
+ * `start`, logging what the connection side reports (refused connections, failing
+ * accepts) to `lg`.
+ * @param c {config.MasterConfig} the configuration (port 0 binds a free port)
+ * @param limits {state.Limits} the scheduler's tunables
+ * @param lg {log.Logger} where to log
+ * @return {Master} the started master
+ * @throws {Error} a `net` error when a port cannot be bound
+ */
+export func startLogged(c as config.MasterConfig, limits as state.Limits, lg as log.Logger) {
     def listener as net.Listener init net.listen(":{$c.port}");
     def bound as string init net.address($listener);
     def port as int init convert.toInt($bound[strings.lastIndexOf($bound, ":") + 1..]);
@@ -220,7 +239,7 @@ export func start(c as config.MasterConfig, limits as state.Limits) {
     } else {
         net.close($m.discovery);
     }
-    task.discard(acceptor($listener, $inbox, $c.token, $limits.heartbeatMs));
+    task.discard(acceptor($listener, $inbox, $c.token, $limits.heartbeatMs, $lg));
     return $m;
 }
 
@@ -285,12 +304,17 @@ export func run( # lint-disable: L201
     def p as store.Pacer init store.pacer($c.persistMs);
     # Commands for workers, delivered as the answer to their next heartbeat.
     def pending as map of string to list of string;
+    # The connection each slot ("node/slot") attached on last.
+    def attached as map of string to int;
     # The last status logged for each job.
     def announced as map of string to string;
     for (def id in $s.jobOrder) {
         $announced[$id] = statusName($s.jobs[$id].status);
     }
     def lastTick as int init 0;
+    # Milliseconds the actor spent working, not reading events, since its clock last
+    # ran: heartbeats waiting in the inbox meanwhile are not the workers' silence.
+    def busy as int init 0;
     def running as bool init true;
     def code as int init 0;
     while ($running) {
@@ -300,14 +324,19 @@ export func run( # lint-disable: L201
             when Register(r) {
                 $s = onRegister($s, $r.name, $r.refs, $r.slots, $r.reply, $limits, $lg, $t);
             }
-            when Attach(a) { onAttach($s, $a.nodeId, $a.slot, $a.reply, $limits); }
-            when Beat(h) {
-                if (maps.has($pending, $h.nodeId) and len($pending[$h.nodeId]) > 0) {
-                    answer($h.reply, proto.Msg.Control{action: $pending[$h.nodeId][0]});
-                    $pending[$h.nodeId] = $pending[$h.nodeId][1..];
-                } else {
-                    $s = onBeat($s, $h.nodeId, $h.reply, $t);
+            when Attach(a) {
+                if (isLive($s, $a.nodeId)) {
+                    $attached[slotKey($a.nodeId, $a.slot)] = $a.conn;
                 }
+                $s = onAttach($s, $a.nodeId, $a.slot, $a.reply, $limits, $t);
+            }
+            when Beat(h) {
+                def due as string init "";
+                if (maps.has($pending, $h.nodeId) and len($pending[$h.nodeId]) > 0) {
+                    $due = $pending[$h.nodeId][0];
+                    $pending[$h.nodeId] = $pending[$h.nodeId][1..];
+                }
+                $s = onBeat($s, $h.nodeId, $due, $h.reply, $t);
             }
             when Command(x) {
                 def problem as string init state.controlError($s, $x.nodeId, $x.action);
@@ -323,30 +352,43 @@ export func run( # lint-disable: L201
                         {"node": $x.nodeId, "by": byWhom($x.fromWorker)});
                 }
             }
-            when Lease(l) { $s = onLease($s, $l.nodeId, $l.slot, $l.reply, $limits, $t); }
+            when Lease(l) {
+                if (isCurrent($attached, $l.nodeId, $l.slot, $l.conn)) {
+                    $s = onLease($s, $l.nodeId, $l.slot, $l.reply, $limits, $t);
+                } else {
+                    answer($l.reply, proto.Msg.Refused{reason: "the slot attached again"});
+                }
+            }
             when Result(r) {
-                answer($r.reply, proto.Msg.Ack{accepted: state.accepts($s, $r.taskId)});
-                $s = state.complete(
-                    $s,
-                    $r.taskId,
-                    $r.nodeId,
-                    $r.result,
-                    $r.units,
-                    $r.computeMs,
-                    $t);
-                $s = state.refill($s, $t);
+                if (isCurrent($attached, $r.nodeId, $r.slot, $r.conn)) {
+                    $s = onResult(
+                        $s,
+                        $r.nodeId,
+                        $r.taskId,
+                        $r.result,
+                        $r.units,
+                        $r.computeMs,
+                        $r.reply,
+                        $lg,
+                        $t);
+                } else {
+                    answer($r.reply, proto.Msg.Ack{accepted: false});
+                }
             }
             when Failure(f) {
-                $s = state.reportFailure($s, $f.taskId, $f.nodeId, $f.errorKind, $f.message, $t);
-                answer($f.reply, proto.Msg.Ack{accepted: true});
-                log.warn(
-                    $lg,
-                    "task failed",
-                    {
-                        "task": $f.taskId,
-                        "node": $f.nodeId,
-                        "error": $f.errorKind + ": " + $f.message
-                    });
+                if (isCurrent($attached, $f.nodeId, $f.slot, $f.conn)) {
+                    $s = onFailure(
+                        $s,
+                        $f.nodeId,
+                        $f.taskId,
+                        $f.errorKind,
+                        $f.message,
+                        $f.reply,
+                        $lg,
+                        $t);
+                } else {
+                    answer($f.reply, proto.Msg.Ack{accepted: false});
+                }
             }
             when Submit(x) {
                 $s = onSubmit($s, $b, $x.kind, $x.priority, $x.spec, $x.files, $x.reply, $lg, $t);
@@ -361,11 +403,13 @@ export func run( # lint-disable: L201
                 }
             }
             when SlotLost(x) {
-                if (maps.has($s.nodes, $x.nodeId)) {
+                if (maps.has($s.nodes, $x.nodeId) and
+                    isCurrent($attached, $x.nodeId, $x.slot, $x.conn)) {
                     $s = state.slotLost($s, $x.nodeId, $x.slot, $t);
                 }
             }
             when NodeLost(x) {
+                $attached = forgetSlots($attached, $s, $x.nodeId);
                 if (isLive($s, $x.nodeId)) {
                     $s = state.control($s, $x.nodeId, "leave", $t);
                     log.info($lg, "node left", {"node": $x.nodeId});
@@ -392,6 +436,8 @@ export func run( # lint-disable: L201
             }
             when Clear(x) {
                 $s = state.clear($s);
+                $announced = keepJobs($announced, $s);
+                $pending = keepNodes($pending, $s);
                 answer($x.reply, proto.Msg.Ack{accepted: true});
                 log.info($lg, "ended jobs and gone nodes cleared", {});
             }
@@ -407,6 +453,8 @@ export func run( # lint-disable: L201
         if ($t - $lastTick >= TICK_MS) {
             $lastTick = $t;
             def before as int init $s.retries;
+            $s = state.excuse($s, $busy, $t);
+            $busy = 0;
             $s = state.expire($s, $t);
             $s = state.refill($s, $t);
             if ($s.retries != $before) {
@@ -435,6 +483,15 @@ export func run( # lint-disable: L201
         }
         if (store.due($p, $t) or (not $running and $p.dirty)) {
             $s = store.flush($b, $s);
+            # Output and results are on disk now: the oldest ended jobs and gone
+            # nodes past what is kept can go (logged first), and what refers to them.
+            $announced = announce($lg, $s, $announced);
+            def known as int init len($s.jobOrder) + len($s.nodeOrder);
+            $s = state.forget($s);
+            if (len($s.jobOrder) + len($s.nodeOrder) != $known) {
+                $announced = keepJobs($announced, $s);
+                $pending = keepNodes($pending, $s);
+            }
             def saved as Saved init saveSnapshot($b, $s, $t);
             $b = $saved.backend;
             $p = store.saved($p, $t);
@@ -443,6 +500,10 @@ export func run( # lint-disable: L201
                 $running = false;
                 $code = 1;
             }
+        }
+        def spent as int init now() - $t;
+        if ($spent > 0) {
+            $busy = $busy + $spent;
         }
     }
     shutdown($m);
@@ -669,9 +730,30 @@ func isQuiet(ev as Event) {
     match ($ev) {
         when Tick { return true; }
         when Query(q) { return true; }
-        when Attach(a) { return true; }
         else { return false; }
     }
+}
+
+# The announced statuses of the jobs the state still has.
+func keepJobs(announced as map of string to string, s as state.State) {
+    def out as map of string to string;
+    for (def id in $announced) {
+        if (maps.has($s.jobs, $id)) {
+            $out[$id] = $announced[$id];
+        }
+    }
+    return $out;
+}
+
+# The commands still due to nodes the state still has.
+func keepNodes(pending as map of string to list of string, s as state.State) {
+    def out as map of string to list of string;
+    for (def id in $pending) {
+        if (maps.has($s.nodes, $id) and len($pending[$id]) > 0) {
+            $out[$id] = $pending[$id];
+        }
+    }
+    return $out;
 }
 
 func shouldStop(lg as log.Logger, s as state.State, exitWhenDone as bool) {
@@ -716,12 +798,23 @@ func onRegister(
         answer($reply, proto.Msg.Refused{reason: "slots must be 1..{config.MAX_SLOTS}"});
         return $s;
     }
+    if (len($name) < 1 or len($name) > state.MAX_NODE_NAME) {
+        answer(
+            $reply,
+            proto.Msg.Refused{reason: "a node name must be 1..{state.MAX_NODE_NAME} characters"});
+        return $s;
+    }
     def id as string init state.nextNodeId($s);
     $s = state.register($s, $name, $refs, $slots, $t);
     def queues as list of string init $s.nodes[$id].queues;
     answer(
         $reply,
-        proto.Msg.Welcome{nodeId: $id, queues: $queues, heartbeatMs: $limits.heartbeatMs});
+        proto.Msg.Welcome{
+            nodeId: $id,
+            queues: $queues,
+            heartbeatMs: $limits.heartbeatMs,
+            proof: ""
+        });
     log.info(
         $lg,
         "node joined",
@@ -729,32 +822,50 @@ func onRegister(
     return $s;
 }
 
+# A slot attaching again has dropped its former connection: the task it held, if
+# any, goes back to the queue.
 func onAttach(
     s as state.State,
     nodeId as string,
     slot as int,
     reply as channel of proto.Msg,
-    limits as state.Limits) {
+    limits as state.Limits,
+    t as int) {
     if (isLive($s, $nodeId) and $slot >= 0 and $slot < $s.nodes[$nodeId].slots) {
+        $s = state.slotLost($s, $nodeId, $slot, $t);
         answer(
             $reply,
             proto.Msg.Welcome{
                 nodeId: $nodeId,
                 queues: $s.nodes[$nodeId].queues,
-                heartbeatMs: $limits.heartbeatMs
+                heartbeatMs: $limits.heartbeatMs,
+                proof: ""
             });
-        return;
+        return $s;
     }
     answer($reply, proto.Msg.Refused{reason: "unknown node, node gone, or no such slot"});
+    return $s;
 }
 
-func onBeat(s as state.State, nodeId as string, reply as channel of proto.Msg, t as int) {
-    if (not isLive($s, $nodeId)) {
+# A heartbeat renews the node's leases; a command due to it (`due`, "" for none) is
+# the answer, even to a node already gone by that command (leave, drain).
+func onBeat(
+    s as state.State,
+    nodeId as string,
+    due as string,
+    reply as channel of proto.Msg,
+    t as int) {
+    if (isLive($s, $nodeId)) {
+        $s = state.heartbeat($s, $nodeId, $t);
+    } elseif ($due == "") {
         answer($reply, proto.Msg.Refused{reason: "node gone"});
         return $s;
     }
-    $s = state.heartbeat($s, $nodeId, $t);
-    answer($reply, proto.Msg.Ack{accepted: true});
+    if ($due != "") {
+        answer($reply, proto.Msg.Control{action: $due});
+    } else {
+        answer($reply, proto.Msg.Ack{accepted: true});
+    }
     return $s;
 }
 
@@ -767,6 +878,21 @@ func onLease(
     t as int) {
     if (not isLive($s, $nodeId)) {
         answer($reply, proto.Msg.Refused{reason: "node gone"});
+        return $s;
+    }
+    if ($slot < 0 or $slot >= $s.nodes[$nodeId].slots) {
+        answer($reply, proto.Msg.Refused{reason: "no such slot"});
+        return $s;
+    }
+    # One task per slot: a slot asks again only after its Result or Failed.
+    def held as string init state.slotTask($s, $nodeId, $slot);
+    if ($held != "") {
+        answer(
+            $reply,
+            proto.Msg.Problem{
+                errorKind: "state",
+                message: "slot {$slot} holds task {$held}: send its Result or Failed first"
+            });
         return $s;
     }
     def id as string init state.pick($s, $nodeId, $t);
@@ -789,6 +915,31 @@ func onLease(
     return $s;
 }
 
+# A result is used if its units and compute time are in range (`state.resultError`);
+# one that is not counts as a failure of the task, as if the worker reported one.
+func onResult(
+    s as state.State,
+    nodeId as string,
+    taskId as string,
+    result as json.Value,
+    units as int,
+    computeMs as int,
+    reply as channel of proto.Msg,
+    lg as log.Logger,
+    t as int) {
+    def problem as string init state.resultError($s, $taskId, $nodeId, $units, $computeMs, $t);
+    if ($problem != "") {
+        answer($reply, proto.Msg.Problem{errorKind: "value", message: $problem});
+        $s = state.reportFailure($s, $taskId, $nodeId, "value", $problem, $t);
+        log.warn($lg, "result refused", {"task": $taskId, "node": $nodeId, "error": $problem});
+        return $s;
+    }
+    answer($reply, proto.Msg.Ack{accepted: state.accepts($s, $taskId)});
+    $s = state.complete($s, $taskId, $nodeId, $result, $units, $computeMs, $t);
+    $s = state.refill($s, $t);
+    return $s;
+}
+
 func onSubmit(
     s as state.State,
     b as store.Backend,
@@ -800,16 +951,32 @@ func onSubmit(
     lg as log.Logger,
     t as int) {
     def id as string init state.nextJobId($s);
-    def problem as string init submitProblem($s, $kindName, $priority, $spec, $files);
-    if ($problem == "") {
-        $problem = beginError($s.kinds[$kindName], withFiles($b, $id, $spec, $files));
+    if (state.openJobCount($s) >= $s.limits.maxOpenJobs) {
+        answer(
+            $reply,
+            proto.Msg.Problem{
+                errorKind: "limit",
+                message: "{$s.limits.maxOpenJobs} jobs are open, the most this master takes"
+            });
+        return $s;
     }
+    def problem as string init submitProblem($s, $kindName, $priority, $spec, $files);
     if ($problem != "") {
         answer($reply, proto.Msg.Problem{errorKind: "value", message: $problem});
         return $s;
     }
+    def full as json.Value init withFiles($b, $id, $spec, $files);
+    $problem = beginError($s.kinds[$kindName], $full);
+    if ($problem != "") {
+        # The id is not used up: the next job takes it, so it must not find these files.
+        if (len(json.keys($files)) > 0) {
+            fs.removeAll(store.inputDir($b, $id));
+        }
+        answer($reply, proto.Msg.Problem{errorKind: "value", message: $problem});
+        return $s;
+    }
     # The kind's begin accepted this very spec just above, so submit does not throw.
-    $s = state.submit($s, $kindName, $priority, withFiles($b, $id, $spec, $files), $t);
+    $s = state.submit($s, $kindName, $priority, $full, $t);
     answer($reply, proto.Msg.Accepted{jobId: $id});
     log.info($lg, "job submitted", {"job": $id, "kind": $kindName, "priority": "{$priority}"});
     return $s;
@@ -817,6 +984,48 @@ func onSubmit(
 
 func now() {
     return time.unixMilliseconds(time.now());
+}
+
+func onFailure(
+    s as state.State,
+    nodeId as string,
+    taskId as string,
+    errorKind as string,
+    message as string,
+    reply as channel of proto.Msg,
+    lg as log.Logger,
+    t as int) {
+    $s = state.reportFailure($s, $taskId, $nodeId, $errorKind, $message, $t);
+    answer($reply, proto.Msg.Ack{accepted: true});
+    log.warn(
+        $lg,
+        "task failed",
+        {"task": $taskId, "node": $nodeId, "error": $errorKind + ": " + $message});
+    return $s;
+}
+
+func slotKey(nodeId as string, slot as int) {
+    return $nodeId + "/{$slot}";
+}
+
+# Whether `conn` is the connection the slot attached on last.
+func isCurrent(attached as map of string to int, nodeId as string, slot as int, conn as int) {
+    def key as string init slotKey($nodeId, $slot);
+    return maps.has($attached, $key) and $attached[$key] == $conn;
+}
+
+# The slots of a node that left, no longer tracked.
+func forgetSlots(attached as map of string to int, s as state.State, nodeId as string) {
+    if (not maps.has($s.nodes, $nodeId)) {
+        return $attached;
+    }
+    for (def i in 0..$s.nodes[$nodeId].slots) {
+        def key as string init slotKey($nodeId, $i);
+        if (maps.has($attached, $key)) {
+            $attached = maps.delete($attached, $key);
+        }
+    }
+    return $attached;
 }
 
 func answer(reply as channel of proto.Msg, m as proto.Msg) {
@@ -906,7 +1115,22 @@ func submitProblem(
             return "file name " + $name + " must be letters, digits, - or _";
         }
     }
-    return "";
+    return filesError($s.kinds[$kindName], $spec, json.keys($files));
+}
+
+# What the kind says about the uploads, or "": a file option must be uploaded, never
+# a path, which would name a file on the master.
+func filesError(k as kind.Kind, spec as json.Value, uploaded as list of string) {
+    def problem as string init "";
+    try {
+        kind.checkFiles($k, $spec, $uploaded);
+    } catch (e) {
+        if ($e.kind == "cancelled") {
+            throw $e;
+        }
+        $problem = $e.kind + ": " + $e.message;
+    }
+    return $problem;
 }
 
 # What the kind's begin says about a spec, or "" when it accepts it: the check
@@ -925,7 +1149,7 @@ func beginError(k as kind.Kind, spec as json.Value) {
 }
 
 # The job's spec with each uploaded file written to the job's input directory and
-# its option set to the stored path. Writing twice writes the same content.
+# its option set to the stored path.
 func withFiles(b as store.Backend, jobId as string, spec as json.Value, files as json.Value) {
     def out as json.Value init specOrEmpty($spec);
     if (len(json.keys($files)) == 0) {
@@ -988,50 +1212,147 @@ func responder(sock as net.UDPSocket, port as int) {
     };
 }
 
+/**
+ * The most connections the master holds open at once; beyond it a new connection is
+ * closed at once (logged with kind "limit").
+ */
+export def const MAX_CONNECTIONS as int init 4096;
+
+/**
+ * How long an authenticated slot or client connection may stall, no byte arriving,
+ * before it is closed, in milliseconds. A slot running a task is exempt; idle slots
+ * ask every `Idle.retryMs` (at most `proto.MAX_WAIT_MS`), `submit --wait` every
+ * 500 ms.
+ */
+export def const IDLE_MS as int init 120000;
+
+# The first and the longest pause after a failed accept, in milliseconds.
+def const ACCEPT_PAUSE_MS as int init 10;
+def const ACCEPT_PAUSE_MAX_MS as int init 1000;
+
 func acceptor(
     listener as net.Listener,
     inbox as channel of Event,
     secret as string,
-    heartbeatMs as int) {
+    heartbeatMs as int,
+    lg as log.Logger) {
     return spawn {
-        return acceptLoop($listener, $inbox, $secret, $heartbeatMs);
+        return acceptLoop($listener, $inbox, $secret, $heartbeatMs, $lg);
     };
 }
 
-# Accept until the listener closes; every connection gets its own task.
+# Accept until the listener closes; every connection gets its own task, at most
+# MAX_CONNECTIONS at once. A failing accept (out of file descriptors, say) is tried
+# again after a pause that doubles up to ACCEPT_PAUSE_MAX_MS.
 func acceptLoop(
     listener as net.Listener,
     inbox as channel of Event,
     secret as string,
-    heartbeatMs as int) {
+    heartbeatMs as int,
+    lg as log.Logger) {
     def served as int init 0;
+    def open as list of task of int;
+    def pauseMs as int init 0;
+    def turnedAway as int init 0;
     while (true) {
         def conn as net.Conn;
+        def failure as string init "";
         try {
             $conn = net.accept($listener);
         } catch (e) {
             if ($e.kind == "closed" or $e.kind == "cancelled") {
+                discardAll($open);
                 return $served;
             }
+            $failure = $e.kind + ": " + $e.message;
+        }
+        if ($failure != "") {
+            if ($pauseMs == 0) {
+                log.warn($lg, "accepting connections fails; pausing", {"error": $failure});
+            }
+            $pauseMs = nextAcceptPause($pauseMs);
+            time.sleep(time.fromMilliseconds($pauseMs));
             continue;
         }
-        task.discard(connection($conn, $inbox, $secret, $heartbeatMs));
+        $pauseMs = 0;
+        $open = stillOpen($open);
+        if (len($open) >= MAX_CONNECTIONS) {
+            wire.closeQuietly($conn);
+            if ($turnedAway == 0) {
+                log.warn(
+                    $lg,
+                    "too many connections; closing new ones",
+                    {"kind": "limit", "max": "{MAX_CONNECTIONS}"});
+            }
+            $turnedAway = $turnedAway + 1;
+            continue;
+        }
+        if ($turnedAway > 0) {
+            log.info($lg, "accepting connections again", {"closed": "{$turnedAway}"});
+            $turnedAway = 0;
+        }
         $served = $served + 1;
+        $open[] = connection($conn, $served, $inbox, $secret, $heartbeatMs);
     }
 }
 
-func connection(conn as net.Conn, inbox as channel of Event, secret as string, heartbeatMs as int) {
+# The pause after a failed accept: ACCEPT_PAUSE_MS first, then doubling.
+func nextAcceptPause(ms as int) {
+    if ($ms == 0) {
+        return ACCEPT_PAUSE_MS;
+    }
+    if ($ms * 2 > ACCEPT_PAUSE_MAX_MS) {
+        return ACCEPT_PAUSE_MAX_MS;
+    }
+    return $ms * 2;
+}
+
+# The connection tasks still running; the ended ones are discarded.
+func stillOpen(tasks as list of task of int) {
+    def out as list of task of int;
+    for (def t in $tasks) {
+        if (task.poll($t)) {
+            task.discard($t);
+        } else {
+            $out[] = $t;
+        }
+    }
+    return $out;
+}
+
+func discardAll(tasks as list of task of int) {
+    for (def t in $tasks) {
+        task.discard($t);
+    }
+}
+
+# `id` numbers the connection, unique while the master runs.
+func connection(
+    conn as net.Conn,
+    id as int,
+    inbox as channel of Event,
+    secret as string,
+    heartbeatMs as int) {
     return spawn {
-        serveConnection($conn, $inbox, $secret, $heartbeatMs);
+        serveConnection($conn, $id, $inbox, $secret, $heartbeatMs);
         return 0;
     };
 }
+
+# What an opening claims: its role, the peer's nonce and proof, and its protocol.
+def struct Claim {
+    role as string,
+    nonce as string,
+    proof as string,
+    protocol as int
+};
 
 # One connection from its challenge to its end. Any failure (the peer went away, a
 # malformed frame, the master stopping) just ends it; what the connection held is
 # released by the actor through NodeLost or SlotLost.
 func serveConnection(
     conn as net.Conn,
+    id as int,
     inbox as channel of Event,
     secret as string,
     heartbeatMs as int) {
@@ -1042,52 +1363,78 @@ func serveConnection(
             $conn,
             proto.Msg.Challenge{protocol: release.PROTOCOL, nonce: $nonce},
             proto.MAX_FRAME);
-        net.setReadDeadline($conn, OPENING_MS);
-        def opening as proto.Msg init wire.receive($conn, proto.MAX_FRAME);
-        net.setReadDeadline($conn, 0);
+        def opening as proto.Msg init wire.receiveWithin($conn, proto.MAX_FRAME, OPENING_MS);
+        def claim as Claim init Claim{role: "", nonce: "", proof: "", protocol: 0};
         match ($opening) {
             when Hello(h) {
-                if (refuse($conn, $h.protocol, $secret, $nonce, $h.proof)) {
-                    return;
-                }
-                def reply as channel of proto.Msg init channel.make(1);
-                channel.send(
-                    $inbox,
-                    Event.Register{name: $h.node, refs: $h.kinds, slots: $h.slots, reply: $reply});
-                def welcome as proto.Msg init channel.recvTimeout($reply, ANSWER_MS);
-                wire.send($conn, $welcome, proto.MAX_FRAME);
-                match ($welcome) {
-                    when Welcome(w) { controlLoop($conn, $inbox, $w.nodeId, $heartbeatMs); }
-                    else { return; }
-                }
+                $claim = Claim{
+                    role: proto.ROLE_HELLO,
+                    nonce: $h.nonce,
+                    proof: $h.proof,
+                    protocol: $h.protocol
+                };
             }
             when Attach(a) {
-                if (refuse($conn, $a.protocol, $secret, $nonce, $a.proof)) {
-                    return;
-                }
-                def reply as channel of proto.Msg init channel.make(1);
-                channel.send($inbox, Event.Attach{nodeId: $a.nodeId, slot: $a.slot, reply: $reply});
-                def welcome as proto.Msg init channel.recvTimeout($reply, ANSWER_MS);
-                wire.send($conn, $welcome, proto.MAX_FRAME);
-                if (proto.name($welcome) == "Welcome") {
-                    slotLoop($conn, $inbox, $a.nodeId, $a.slot);
-                }
+                $claim = Claim{
+                    role: proto.ROLE_ATTACH,
+                    nonce: $a.nonce,
+                    proof: $a.proof,
+                    protocol: $a.protocol
+                };
             }
             when Client(x) {
-                if (refuse($conn, $x.protocol, $secret, $nonce, $x.proof)) {
-                    return;
-                }
-                wire.send(
-                    $conn,
-                    proto.Msg.Welcome{nodeId: "", queues: [], heartbeatMs: 0},
-                    proto.MAX_FRAME);
-                clientLoop($conn, $inbox);
+                $claim = Claim{
+                    role: proto.ROLE_CLIENT,
+                    nonce: $x.nonce,
+                    proof: $x.proof,
+                    protocol: $x.protocol
+                };
             }
             else {
                 wire.send(
                     $conn,
                     proto.Msg.Refused{reason: "expected Hello, Attach or Client"},
                     proto.MAX_FRAME);
+                return;
+            }
+        }
+        if (refuse($conn, $claim, $secret, $nonce)) {
+            return;
+        }
+        def welcome as proto.Msg init proto.Msg.Welcome{
+            nodeId: "",
+            queues: [],
+            heartbeatMs: 0,
+            proof: ""
+        };
+        def reply as channel of proto.Msg init channel.make(1);
+        match ($opening) {
+            when Hello(h) {
+                channel.send(
+                    $inbox,
+                    Event.Register{name: $h.node, refs: $h.kinds, slots: $h.slots, reply: $reply});
+                $welcome = channel.recvTimeout($reply, ANSWER_MS);
+            }
+            when Attach(a) {
+                channel.send(
+                    $inbox,
+                    Event.Attach{nodeId: $a.nodeId, slot: $a.slot, conn: $id, reply: $reply});
+                $welcome = channel.recvTimeout($reply, ANSWER_MS);
+            }
+            else {
+            }
+        }
+        $welcome = vouched($welcome, $secret, $claim.role, $nonce, $claim.nonce);
+        wire.send($conn, $welcome, proto.MAX_FRAME);
+        match ($welcome) {
+            when Welcome(w) {
+                match ($opening) {
+                    when Hello(h) { controlLoop($conn, $inbox, $w.nodeId, $heartbeatMs); }
+                    when Attach(a) { slotLoop($conn, $id, $inbox, $a.nodeId, $a.slot); }
+                    else { clientLoop($conn, $inbox); }
+                }
+            }
+            else {
             }
         }
     } catch (e) {
@@ -1098,11 +1445,11 @@ func serveConnection(
 }
 
 # Refuse a peer speaking another protocol or failing the secret; true when refused.
-func refuse(conn as net.Conn, protocol as int, secret as string, nonce as string, given as string) {
+func refuse(conn as net.Conn, claim as Claim, secret as string, nonce as string) {
     def reason as string init "";
-    if ($protocol != release.PROTOCOL) {
-        $reason = "protocol {$protocol}, this master speaks {release.PROTOCOL}";
-    } elseif (not proto.checkProof($secret, $nonce, $given)) {
+    if ($claim.protocol != release.PROTOCOL) {
+        $reason = "protocol {$claim.protocol}, this master speaks {release.PROTOCOL}";
+    } elseif (not proto.checkProof($secret, $claim.role, $nonce, $claim.nonce, $claim.proof)) {
         $reason = "wrong or missing token";
     }
     if ($reason == "") {
@@ -1110,6 +1457,26 @@ func refuse(conn as net.Conn, protocol as int, secret as string, nonce as string
     }
     wire.send($conn, proto.Msg.Refused{reason: $reason}, proto.MAX_FRAME);
     return true;
+}
+
+# A Welcome with the master's proof for this opening; any other answer as it is.
+func vouched(
+    answer as proto.Msg,
+    secret as string,
+    role as string,
+    nonce as string,
+    peerNonce as string) {
+    match ($answer) {
+        when Welcome(w) {
+            return proto.Msg.Welcome{
+                nodeId: $w.nodeId,
+                queues: $w.queues,
+                heartbeatMs: $w.heartbeatMs,
+                proof: proto.masterProof($secret, $role, $nonce, $peerNonce)
+            };
+        }
+        else { return $answer; }
+    }
 }
 
 func controlLoop(
@@ -1150,20 +1517,34 @@ func controlLoop(
     }
 }
 
-func slotLoop(conn as net.Conn, inbox as channel of Event, nodeId as string, slot as int) {
-    defer tell($inbox, Event.SlotLost{nodeId: $nodeId, slot: $slot});
+# A slot asks again at once after an Ack or the Welcome and within Idle.retryMs
+# after an Idle, so a stall of IDLE_MS ends the connection; while it runs a task it
+# may be silent for as long as the task takes.
+func slotLoop(
+    conn as net.Conn,
+    id as int,
+    inbox as channel of Event,
+    nodeId as string,
+    slot as int) {
+    defer tell($inbox, Event.SlotLost{nodeId: $nodeId, slot: $slot, conn: $id});
+    net.setIdleTimeout($conn, IDLE_MS);
     while (true) {
         def m as proto.Msg init wire.receive($conn, proto.MAX_FRAME);
+        net.setIdleTimeout($conn, IDLE_MS);
         def reply as channel of proto.Msg init channel.make(1);
         match ($m) {
             when Lease(l) {
-                channel.send($inbox, Event.Lease{nodeId: $nodeId, slot: $slot, reply: $reply});
+                channel.send(
+                    $inbox,
+                    Event.Lease{nodeId: $nodeId, slot: $slot, conn: $id, reply: $reply});
             }
             when Result(r) {
                 channel.send(
                     $inbox,
                     Event.Result{
                         nodeId: $nodeId,
+                        slot: $slot,
+                        conn: $id,
                         taskId: $r.taskId,
                         result: $r.result,
                         units: $r.units,
@@ -1176,6 +1557,8 @@ func slotLoop(conn as net.Conn, inbox as channel of Event, nodeId as string, slo
                     $inbox,
                     Event.Failure{
                         nodeId: $nodeId,
+                        slot: $slot,
+                        conn: $id,
                         taskId: $f.taskId,
                         errorKind: $f.errorKind,
                         message: $f.message,
@@ -1193,11 +1576,18 @@ func slotLoop(conn as net.Conn, inbox as channel of Event, nodeId as string, slo
                 return;
             }
         }
-        wire.send($conn, channel.recvTimeout($reply, ANSWER_MS), proto.MAX_FRAME);
+        def answer as proto.Msg init channel.recvTimeout($reply, ANSWER_MS);
+        wire.send($conn, $answer, proto.MAX_FRAME);
+        if (proto.name($answer) == "Task") {
+            net.setIdleTimeout($conn, 0);
+        }
     }
 }
 
+# A client asks at least every IDLE_MS (`submit --wait` every 500 ms); one that
+# stalls that long is closed. An upload that keeps moving is never cut.
 func clientLoop(conn as net.Conn, inbox as channel of Event) {
+    net.setIdleTimeout($conn, IDLE_MS);
     while (true) {
         def m as proto.Msg init wire.receive($conn, proto.MAX_UPLOAD);
         def reply as channel of proto.Msg init channel.make(1);

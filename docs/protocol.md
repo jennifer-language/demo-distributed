@@ -1,6 +1,6 @@
 # Protocol
 
-Two parts: discovery over UDP, everything else over TCP. Protocol version: **1**
+Two parts: discovery over UDP, everything else over TCP. Protocol version: **2**
 (`release.PROTOCOL`); a peer speaking another version is refused.
 
 ## Discovery (UDP, port 7401)
@@ -11,14 +11,15 @@ answers for 700 ms. Loopback is asked too because a broadcast can be refused (a
 container, a firewall) and does not always reach a listener on the same machine.
 
 ```json
-{"distributed": "query", "protocol": 1}
-{"distributed": "offer", "protocol": 1, "port": 7400}
+{"distributed": "query", "protocol": 2}
+{"distributed": "offer", "protocol": 2, "port": 7400}
 ```
 
 The master answers each query with an offer. The master's address is the address
 the offer **came from**, with the port from the message: an answer cannot point
 anyone at a machine other than its own. Anything else arriving on the port is
-ignored.
+ignored. Discovery is not authenticated: with a token, a peer checks the master's
+proof at the opening and skips an answer that fails it.
 
 ## Frames (TCP, port 7400)
 
@@ -36,8 +37,9 @@ a variant without fields.
 "Heartbeat"
 ```
 
-Decoding is strict: an unknown variant, a missing field or a field of the wrong type
-ends the connection. Fields the reader does not know are ignored.
+Decoding is strict: an unknown variant, a missing field, a field of the wrong type,
+an integer past int64, a malformed nonce or a wait out of range ends the connection.
+Fields the reader does not know are ignored.
 
 ## Opening
 
@@ -51,20 +53,42 @@ and the peer's answer decides what the connection is:
 
 | Opening | Sent by | Answer |
 |---|---|---|
-| `Hello{protocol, node, kinds, slots, proof}` | a worker's control connection | `Welcome{nodeId, queues, heartbeatMs}` or `Refused{reason}` |
-| `Attach{protocol, nodeId, slot, proof}` | one slot of a registered worker | `Welcome` or `Refused` |
-| `Client{protocol, proof}` | `submit` | `Welcome` (empty fields) or `Refused` |
+| `Hello{protocol, node, kinds, slots, nonce, proof}` | a worker's control connection | `Welcome{nodeId, queues, heartbeatMs, proof}` or `Refused{reason}` |
+| `Attach{protocol, nodeId, slot, nonce, proof}` | one slot of a registered worker | `Welcome` or `Refused` |
+| `Client{protocol, nonce, proof}` | `submit` | `Welcome` (empty fields but `proof`) or `Refused` |
 
 `kinds` lists the worker's kinds as `name@version`; `Welcome.queues` names those the
 master runs in exactly that version, which is what the worker serves. A worker whose
-`queues` come back empty stops.
+`queues` come back empty stops; one naming a kind the worker did not offer is an
+unusable answer (the worker connects again).
 
-**Proof.** With a shared secret (`--token`, `DISTRIBUTED_TOKEN`), `proof` is the hex
-HMAC-SHA256 of the challenge's nonce, keyed with the secret; the master compares it
-in constant time. Without a secret it is `""` and anything is accepted. The secret
-itself never crosses the network; the traffic is not encrypted.
+**Authentication** is mutual and bound to the role. Each nonce is 16 random bytes as
+32 lowercase hex digits: `Challenge.nonce` the master's, the opening's `nonce` the
+peer's own. With a shared secret (`--token`, `DISTRIBUTED_TOKEN`):
 
-The opening must arrive within 10 s.
+| Proof | Hex HMAC-SHA256, keyed with the secret, of |
+|---|---|
+| the opening's `proof` | `role + "\|" + masterNonce + "\|" + peerNonce` |
+| `Welcome.proof` | `"master\|" + role + "\|" + masterNonce + "\|" + peerNonce` |
+
+`role` is `hello`, `attach` or `client`. The master checks the peer's proof in
+constant time and answers `Refused` to a wrong one. The peer checks `Welcome.proof`
+in constant time before it sends anything else; a wrong or empty one ends the
+connection. A worker that found the master by discovery then tries the next answer,
+or discovers again after a pause that doubles up to 30 s; one given `--master`, and
+`submit`, stop with an error. Without a secret both proofs are `""` and nothing is
+checked. The secret never crosses the network; the traffic is not encrypted.
+
+## Timing
+
+| | |
+|---|---|
+| opening | the master waits 10 s for it; a peer waits 10 s for `Challenge` |
+| answers | the master answers a request within 30 s or closes; a peer waits 40 s, then counts the connection lost |
+| control connection | closed by the master after 5 heartbeats plus a second of silence |
+| slot, client connection | closed by the master after 120 s without a byte, except a slot while it runs a task |
+| `Idle.retryMs`, `Welcome.heartbeatMs` | at most 60000; `retryMs` at least 1, a worker's `heartbeatMs` at least 1 |
+| connections | at most 4096 open at the master; a further one is closed at once |
 
 ## Control connection
 
@@ -80,8 +104,8 @@ pending command if it has one (`pause`, `resume`, `drain`, `leave`, from its scr
 so it never writes to a worker unasked. The worker sends `Control` for its own
 decisions: `drain` and `leave` on signals, `pause`/`resume` on SIGUSR2.
 
-A control connection silent for 5 heartbeats plus a second is closed; a closed
-control connection means the node has left, and its leases return to the queues.
+A closed control connection means the node has left, and its leases return to the
+queues.
 
 ## Slot connection
 
@@ -97,7 +121,13 @@ slot -> Failed{taskId, errorKind, message}
 
 `units` and `computeMs` feed the master's task sizing (see
 [architecture.md](architecture.md)). A closed slot connection returns that slot's
-lease to the queue.
+lease to the queue. A slot that attaches again supersedes its former connection:
+that one's lease returns to the queue, and its later messages are answered with
+`Refused` (`Lease`) or `Ack{accepted: false}`.
+
+A worker answers a `Task` of a kind it does not serve (not in its `Welcome.queues`)
+with `Failed{errorKind: "kind"}`, and a result too large for a frame with
+`Failed{errorKind: "limit"}`.
 
 ## Client connection
 

@@ -101,27 +101,32 @@ def struct Fake {
 
 func fakeWorker(address as string) {
     def control as net.Conn init net.connect($address);
-    wire.receive($control, proto.MAX_FRAME);
     def hello as proto.Msg init proto.Msg.Hello{
         protocol: release.PROTOCOL,
         node: "fake",
         kinds: ["pi@1.0.0"],
         slots: 1,
+        nonce: "",
         proof: ""
     };
     def nodeId as string init "";
-    def welcome as proto.Msg init wire.ask($control, $hello, proto.MAX_FRAME);
+    def welcome as proto.Msg init wire.open($control, $hello, "");
     match ($welcome) {
         when Welcome(w) { $nodeId = $w.nodeId; }
         else {
         }
     }
     def slot as net.Conn init net.connect($address);
-    wire.receive($slot, proto.MAX_FRAME);
-    wire.ask(
+    wire.open(
         $slot,
-        proto.Msg.Attach{protocol: release.PROTOCOL, nodeId: $nodeId, slot: 0, proof: ""},
-        proto.MAX_FRAME);
+        proto.Msg.Attach{
+            protocol: release.PROTOCOL,
+            nodeId: $nodeId,
+            slot: 0,
+            nonce: "",
+            proof: ""
+        },
+        "");
     def taskId as string init "";
     def leased as proto.Msg init wire.ask($slot, proto.Msg.Lease{queues: ["pi"]}, proto.MAX_FRAME);
     match ($leased) {
@@ -252,6 +257,59 @@ func testAVanishedWorkersTaskIsDoneByAnother() {
         pi.hexDigits(0, 96));
 }
 
+# A second connection for slot 0 of node `nodeId`, past its Welcome.
+func attachSlot(address as string, nodeId as string) {
+    def slot as net.Conn init net.connect($address);
+    wire.open(
+        $slot,
+        proto.Msg.Attach{
+            protocol: release.PROTOCOL,
+            nodeId: $nodeId,
+            slot: 0,
+            nonce: "",
+            proof: ""
+        },
+        "");
+    return $slot;
+}
+
+func testASupersededSlotConnectionIsIgnored() {
+    def dir as string init fs.makeTempDir("", "master-test-");
+    defer fs.removeAll($dir);
+    def c as config.MasterConfig init masterConfig($dir, "");
+    def m as Master init start($c, fastLimits());
+    def mt as task of int init runMaster($m, $c);
+    def id as string init submitTo($m.address, "pi", json.map({"digits": "6"}));
+    def fake as Fake init fakeWorker($m.address);
+    # The slot attaches again on a new connection (as after a broken one) and leases.
+    def again as net.Conn init attachSlot($m.address, "n1");
+    def leased as proto.Msg init wire.ask($again, proto.Msg.Lease{queues: ["pi"]}, proto.MAX_FRAME);
+    def payload as json.Value init json.map();
+    match ($leased) {
+        when Task(t) {
+            testing.assertEqual($t.taskId, $fake.taskId);
+            $payload = $t.payload;
+        }
+        else { testing.assertEqual(proto.name($leased), "Task"); }
+    }
+    def outcome as proto.Msg init worker.execute(kinds.registry(), $fake.taskId, "pi", $payload);
+    # The old connection is stale: no lease, no result, and its end costs nothing.
+    testing.assertEqual(
+        proto.name(wire.ask($fake.slot, proto.Msg.Lease{queues: ["pi"]}, proto.MAX_FRAME)),
+        "Refused");
+    testing.assertEqual(
+        wire.ask($fake.slot, $outcome, proto.MAX_FRAME),
+        proto.Msg.Ack{accepted: false});
+    wire.closeQuietly($fake.slot);
+    time.sleep(time.fromMilliseconds(200));
+    testing.assertEqual(wire.ask($again, $outcome, proto.MAX_FRAME), proto.Msg.Ack{accepted: true});
+    def r as client.JobReport init queryAt($m.address, $id);
+    testing.assertEqual($r.status, "Finished");
+    wire.closeQuietly($again);
+    wire.closeQuietly($fake.control);
+    testing.assertEqual(finish($m, $mt), 0);
+}
+
 func testTokenIsRequired() {
     def dir as string init fs.makeTempDir("", "master-test-");
     defer fs.removeAll($dir);
@@ -262,6 +320,50 @@ func testTokenIsRequired() {
     testing.assertThrowsArgs("connectWithToken", [$m.address, "wrong"], "client");
     testing.assertThrowsArgs("connectWithToken", [$m.address, ""], "client");
     wire.closeQuietly(client.connect($m.address, "s3cret"));
+    testing.assertEqual(finish($m, $mt), 0);
+}
+
+# The relay attack: a worker's Hello proof, offered as a Client proof on the same
+# challenge, is refused.
+func relayedProof(address as string, secret as string) {
+    def conn as net.Conn init net.connect($address);
+    defer wire.closeQuietly($conn);
+    def challenge as proto.Msg init wire.receive($conn, proto.MAX_FRAME);
+    def n as string init "";
+    match ($challenge) {
+        when Challenge(c) { $n = $c.nonce; }
+        else {
+        }
+    }
+    def mine as string init proto.nonce();
+    return wire.ask(
+        $conn,
+        proto.Msg.Client{
+            protocol: release.PROTOCOL,
+            nonce: $mine,
+            proof: proto.proof($secret, proto.ROLE_HELLO, $n, $mine)
+        },
+        proto.MAX_FRAME);
+}
+
+func testProofsAreBoundToTheRole() {
+    def dir as string init fs.makeTempDir("", "master-test-");
+    defer fs.removeAll($dir);
+    def c as config.MasterConfig init masterConfig($dir, "s3cret");
+    def m as Master init start($c, fastLimits());
+    def mt as task of int init runMaster($m, $c);
+    testing.assertEqual(proto.name(relayedProof($m.address, "s3cret")), "Refused");
+    testing.assertEqual(finish($m, $mt), 0);
+}
+
+func testPeersWithATokenRefuseAMasterWithout() {
+    def dir as string init fs.makeTempDir("", "master-test-");
+    defer fs.removeAll($dir);
+    def c as config.MasterConfig init masterConfig($dir, "");
+    def m as Master init start($c, fastLimits());
+    def mt as task of int init runMaster($m, $c);
+    testing.assertThrowsArgs("connectWithToken", [$m.address, "s3cret"], "client");
+    testing.assertEqual(task.waitTimeout(runWorker($m.address, 1, "s3cret"), WAIT_MS), 1);
     testing.assertEqual(finish($m, $mt), 0);
 }
 
@@ -280,6 +382,40 @@ func testBadSubmissionsAreRefused() {
     testing.assertThrowsArgs("queryAt", [$m.address, "j9"], "client");
     # Nothing was accepted, so the next job is the first.
     testing.assertEqual(submitTo($m.address, "pi", json.map({"digits": "6"})), "j1");
+    testing.assertEqual(finish($m, $mt), 0);
+}
+
+func submitFiles(address as string, kindName as string, spec as json.Value, files as json.Value) {
+    def conn as net.Conn init client.connect($address, "");
+    defer wire.closeQuietly($conn);
+    return client.submit($conn, $kindName, 0, $spec, $files);
+}
+
+func testFileOptionsMustBeUploads() {
+    def dir as string init fs.makeTempDir("", "master-test-");
+    defer fs.removeAll($dir);
+    def c as config.MasterConfig init masterConfig($dir, "");
+    def m as Master init start($c, fastLimits());
+    def mt as task of int init runMaster($m, $c);
+    # A path would name a file on the master: refused before anything is read.
+    def secret as string init textFile("not for clients\n");
+    defer fs.remove($secret);
+    testing.assertThrowsArgs(
+        "submitFiles",
+        [$m.address, "wordcount", json.map({"input": $secret}), json.map()],
+        "client");
+    # An upload the kind refuses in begin leaves no files behind for the next job.
+    testing.assertThrowsArgs(
+        "submitFiles",
+        [$m.address, "wordcount", json.map({"top": "-1"}), json.map({"input": sampleText()})],
+        "client");
+    testing.assertFalse(fs.exists(path.join($dir, "jobs", "j1", "input", "input")));
+    def id as string init submitFiles(
+        $m.address,
+        "wordcount",
+        json.map({"top": "3"}),
+        json.map({"input": sampleText()}));
+    testing.assertEqual($id, "j1");
     testing.assertEqual(finish($m, $mt), 0);
 }
 

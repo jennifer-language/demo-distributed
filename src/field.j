@@ -36,11 +36,25 @@ export func getString(doc as json.Value, ptr as string, errKind as string) {
  * @param ptr {string} JSON Pointer to the node
  * @param errKind {string} the kind of the error thrown when it is not there
  * @return {int} the integer
- * @throws {Error} kind `errKind` when the node is missing or not an integer
+ * @throws {Error} kind `errKind` when the node is missing, not an integer, or past
+ *     int64
  */
 export func getInt(doc as json.Value, ptr as string, errKind as string) {
     need($doc, $ptr, "int", $errKind);
-    return json.asInt($doc, $ptr);
+    def n as int init 0;
+    def fits as bool init true;
+    try {
+        $n = json.asInt($doc, $ptr);
+    } catch (e) {
+        if ($e.kind == "limit") {
+            throw $e;
+        }
+        $fits = false;
+    }
+    if (not $fits) {
+        fail($errKind, $ptr + " does not fit a 64-bit integer");
+    }
+    return $n;
 }
 
 /**

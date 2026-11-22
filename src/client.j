@@ -11,8 +11,9 @@
  *     def id as string init client.submit($conn, "pi", 0, json.map({"digits": 1000}), json.map());
  *     def r as client.JobReport init client.waitFor($conn, $id, 500);
  *
- * Errors: `"client"` for a refusal or a problem the master reports; the `net` and
- * `proto` errors of the connection pass through.
+ * Errors: `"client"` for a refusal, a problem the master reports, or a master that
+ * does not prove the token; the `net` and `proto` errors of the connection pass
+ * through (`"timeout"` for an answer missing for `proto.ANSWER_MS`).
  * @module client
  * @author mplx <jennifer@mplx.dev>
  * @license LGPL-3.0-only
@@ -56,24 +57,43 @@ export def struct JobReport {
 };
 
 /**
+ * How long connecting to a master may take, in milliseconds.
+ */
+export def const CONNECT_MS as int init 10000;
+
+/**
  * Connect to a master as a client.
  * @param address {string} the master, `host:port`
  * @param secret {string} the shared secret, "" for none
  * @return {net.Conn} the connection, past the handshake
- * @throws {Error} kind "client" when the master refuses; `net` errors when unreachable
+ * @throws {Error} kind "client" when the master refuses or does not prove the
+ *     secret; `net` errors when unreachable
  */
 export func connect(address as string, secret as string) {
-    def conn as net.Conn init net.connect($address);
-    def m as proto.Msg init wire.receive($conn, proto.MAX_FRAME);
-    def nonce as string init "";
-    match ($m) {
-        when Challenge(c) { $nonce = $c.nonce; }
-        else { fail("expected Challenge, got " + proto.name($m)); }
+    return connectWithin($address, $secret, CONNECT_MS);
+}
+
+# connect, giving the TCP connect at most connectMs.
+func connectWithin(address as string, secret as string, connectMs as int) {
+    def conn as net.Conn init net.connectWith($address, net.ConnectOptions{timeoutMs: $connectMs});
+    errdefer wire.closeQuietly($conn);
+    def answer as proto.Msg init proto.Msg.Heartbeat;
+    def impostor as bool init false;
+    try {
+        $answer = wire.open(
+            $conn,
+            proto.Msg.Client{protocol: release.PROTOCOL, nonce: "", proof: ""},
+            $secret);
+    } catch (e) {
+        if ($e.kind != "auth") {
+            throw $e;
+        }
+        $impostor = true;
     }
-    def answer as proto.Msg init wire.ask(
-        $conn,
-        proto.Msg.Client{protocol: release.PROTOCOL, proof: proto.proof($secret, $nonce)},
-        proto.MAX_FRAME);
+    if ($impostor) {
+        fail("the master at " + $address +
+            " did not prove the token: a different token, or not the master");
+    }
     match ($answer) {
         when Welcome(w) { return $conn; }
         when Refused(r) { fail("the master refused: " + $r.reason); }
@@ -97,10 +117,11 @@ export func submit(
     priority as int,
     spec as json.Value,
     files as json.Value) {
-    def m as proto.Msg init wire.ask(
+    def m as proto.Msg init wire.request(
         $conn,
         proto.Msg.Submit{kind: $kindName, priority: $priority, spec: $spec, files: $files},
-        proto.MAX_UPLOAD);
+        proto.MAX_UPLOAD,
+        proto.ANSWER_MS);
     match ($m) {
         when Accepted(a) { return $a.jobId; }
         when Problem(p) { fail($p.errorKind + ": " + $p.message); }
@@ -116,7 +137,11 @@ export func submit(
  * @throws {Error} kind "client" for an unknown job
  */
 export func query(conn as net.Conn, jobId as string) {
-    def m as proto.Msg init wire.ask($conn, proto.Msg.Query{jobId: $jobId}, proto.MAX_FRAME);
+    def m as proto.Msg init wire.request(
+        $conn,
+        proto.Msg.Query{jobId: $jobId},
+        proto.MAX_FRAME,
+        proto.ANSWER_MS);
     match ($m) {
         when Report(r) {
             return JobReport{
@@ -207,19 +232,20 @@ export func main(c as config.SubmitConfig) {
 }
 
 func submitAndFollow(c as config.SubmitConfig) {
-    def address as string init $c.master;
-    if ($address == "") {
-        def found as list of string init beacon.discover($c.discoveryPort, beacon.DISCOVER_MS);
-        if (len($found) == 0) {
-            fail("no master answered on discovery port {$c.discoveryPort}; give one with --master");
-        }
-        $address = $found[0];
-    }
     def files as json.Value init json.map();
     for (def key in $c.files) {
         $files = json.set($files, "/" + $key, readUpload($c.files[$key]));
     }
-    def conn as net.Conn init connect($address, $c.token);
+    def found as list of string init [$c.master];
+    if ($c.master == "") {
+        $found = beacon.discover($c.discoveryPort, beacon.DISCOVER_MS);
+        if (len($found) == 0) {
+            fail("no master answered on discovery port {$c.discoveryPort}; give one with --master");
+        }
+    }
+    def picked as Picked init pick($found, $c.token);
+    def address as string init $picked.address;
+    def conn as net.Conn init $picked.conn;
     defer wire.closeQuietly($conn);
     def id as string init submit($conn, $c.kind, $c.priority, json.map($c.options), $files);
     io.printf("%s\n", $id);
@@ -233,6 +259,29 @@ func submitAndFollow(c as config.SubmitConfig) {
     }
     io.printf("%s\n", json.encodePretty($r.result));
     return 0;
+}
+
+# A master found by discovery and connected to.
+def struct Picked {
+    address as string,
+    conn as net.Conn
+};
+
+# Connect to the first of the addresses that answers and proves the token; the last
+# error when none does.
+func pick(addresses as list of string, secret as string) {
+    def last as string init "";
+    for (def a in $addresses) {
+        try {
+            return Picked{address: $a, conn: connect($a, $secret)};
+        } catch (e) {
+            if ($e.kind == "cancelled" or len($addresses) == 1) {
+                throw $e;
+            }
+            $last = $a + ": " + $e.kind + ": " + $e.message;
+        }
+    }
+    fail("no master that answered discovery could be used; last: " + $last);
 }
 
 /**
@@ -287,15 +336,19 @@ func poll(conn as net.Conn, jobId as string) {
     return Polled{ok: true, report: $r};
 }
 
+# Connect again within RECONNECT_MS of wall-clock time, connect attempts included.
 func reconnect(address as string, secret as string) {
-    def waited as int init 0;
-    while ($waited < RECONNECT_MS) {
+    def deadline as int init nowMs() + RECONNECT_MS;
+    while (nowMs() < $deadline) {
         time.sleep(time.fromMilliseconds(500));
-        $waited = $waited + 500;
+        def left as int init $deadline - nowMs();
+        if ($left < 1) {
+            break;
+        }
         def conn as net.Conn;
         def ok as bool init true;
         try {
-            $conn = connect($address, $secret);
+            $conn = connectWithin($address, $secret, minimum($left, CONNECT_MS));
         } catch (e) {
             if ($e.kind == "cancelled" or $e.kind == "client") {
                 throw $e;
@@ -307,6 +360,17 @@ func reconnect(address as string, secret as string) {
         }
     }
     fail("lost the master at " + $address + " and could not reach it again");
+}
+
+func minimum(a as int, b as int) {
+    if ($a < $b) {
+        return $a;
+    }
+    return $b;
+}
+
+func nowMs() {
+    return time.unixMilliseconds(time.now());
 }
 
 func fail(msg as string) {

@@ -70,3 +70,16 @@ func testRejectsBadOptions() {
 func testDefinitionIsValid() {
     testing.assertEqual(kind.ref(kind.validate(define())), "sleep@1.0.0");
 }
+
+func testRefusesContradictoryAndUnknownOptions() {
+    testing.assertThrowsArgs("beginWith", ['{"seconds": "2", "ms": "5"}'], "value");
+    testing.assertThrowsArgs("kindBegin", ['{"secs": "2"}'], "value");
+}
+
+func testHugeSecondsIsAValueError() {
+    testing.assertThrowsArgs("beginWith", ['{"seconds": "999999999999999999"}'], "value");
+}
+
+func kindBegin(text as string) {
+    kind.begin(define(), opts($text));
+}

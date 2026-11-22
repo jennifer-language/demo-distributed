@@ -17,7 +17,8 @@
 #
 #     sh scripts/smoke.sh
 #
-# JENNIFER picks the interpreter. SMOKE_SLOW multiplies every timeout (a slow CI host).
+# JENNIFER picks the interpreter. SMOKE_SLOW multiplies every timeout (a slow CI host);
+# a foreground command (submit, local) that runs past DIST_LIMIT seconds fails the run.
 # Everything runs in a temporary directory, removed at the end; on a failure its logs
 # are printed first.
 
@@ -28,6 +29,7 @@ root=$(pwd)
 jennifer=${JENNIFER:-jennifer}
 slow=${SMOKE_SLOW:-1}
 OVERHEAD_MAX=${OVERHEAD_MAX:-10}
+DIST_LIMIT=${DIST_LIMIT:-180}
 
 tmp=$(mktemp -d)
 base=$((20000 + $$ % 20000))
@@ -57,8 +59,9 @@ say() {
     echo "== $*"
 }
 
+# A foreground run, stopped (status 124) past DIST_LIMIT seconds.
 dist() {
-    "$jennifer" run "$root/bin/distributed" "$@"
+    timeout "$((DIST_LIMIT * slow))" "$jennifer" run "$root/bin/distributed" "$@"
 }
 
 # Run in the background, logging to $tmp/NAME.log; the PID lands in $last.
@@ -100,6 +103,12 @@ wait_for() {
 
 logged() {
     grep -q "$2" "$tmp/$1.log"
+}
+
+# job_running OUTFILE: the job whose id `submit` printed first into OUTFILE runs.
+job_running() {
+    job=$(head -n1 "$1" 2>/dev/null)
+    [ -n "$job" ] && grep -q "job=$job status=Running" "$tmp/master.log"
 }
 
 size_is() {
@@ -155,10 +164,10 @@ echo "   $(grep -m1 '"words"' "$tmp/wc.ref" | tr -d ' ,') words, same result dis
 # --- 2. pi with a worker killed mid-job ---------------------------------------------
 say "pi, killing worker w1 mid-job (the shell reports the kill)"
 dist local pi -o digits=1800 -O "$tmp/pi.ref" >/dev/null || fail "local pi"
-"$jennifer" run "$root/bin/distributed" submit pi -m "127.0.0.1:$port" -o digits=1800 -w >"$tmp/pi.out" 2>>"$tmp/submit.log" &
+"$jennifer" run "$root/bin/distributed" submit pi -m "127.0.0.1:$port" -o digits=1800 -w >"$tmp/pi.out" 2>"$tmp/pi.log" &
 submit=$!
 pids="$pids $submit"
-wait_for 20 logged submit "Running" || fail "the pi job did not start"
+wait_for 20 job_running "$tmp/pi.out" || fail "the pi job did not start"
 sleep 1
 kill -9 "$w1"
 wait_for 10 logged master "node left" || fail "the master did not notice worker w1 leaving"
@@ -181,10 +190,10 @@ say "killing the master mid-job and restarting it (the shell reports the kill)"
 start_worker w3 2
 dist local pi -o start=600 -o digits=1200 -O "$tmp/pi2.ref" >/dev/null || fail "local pi"
 "$jennifer" run "$root/bin/distributed" submit pi -m "127.0.0.1:$port" -o start=600 -o digits=1200 -w \
-    >"$tmp/pi2.out" 2>>"$tmp/submit.log" &
+    >"$tmp/pi2.out" 2>"$tmp/pi2.log" &
 submit=$!
 pids="$pids $submit"
-wait_for 20 logged master "job=j3 status=Running" || fail "the second pi job did not start"
+wait_for 20 job_running "$tmp/pi2.out" || fail "the second pi job did not start"
 sleep 2
 kill -9 "$master"
 sleep 0.5
@@ -195,7 +204,7 @@ wait_gone "$submit" 180 || fail "the second pi job did not finish after the rest
 id=$(head -n1 "$tmp/pi2.out")
 wait_for 5 size_is "$tmp/var/jobs/$id/output.txt" 1200 || fail "pi output after restart incomplete"
 cmp -s "$tmp/var/jobs/$id/output.txt" "$tmp/pi2.ref" || fail "pi after restart: the digits differ from the local run"
-logged submit "lost the master, reconnecting" || fail "submit did not see the restart"
+logged pi2 "lost the master, reconnecting" || fail "submit did not see the restart"
 echo "   1200 digits from position 600, identical to the local run, across a master crash"
 
 # --- 5. overhead -----------------------------------------------------------------------

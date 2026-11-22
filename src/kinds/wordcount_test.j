@@ -10,6 +10,7 @@
 
 use testing;
 use lists;
+use time;
 
 # --- helpers --------------------------------------------------------------------
 
@@ -228,4 +229,39 @@ func testPendingCountsFoldEveryFewMerges() {
     testing.assertTrue($i > FOLD_AT);
     def reference as kind.LocalRun init kind.runLocal(define(), specFor($p), 0, 0);
     testing.assertEqual(json.encode(finish($acc)), json.encode($reference.result));
+}
+
+func testTopIsCapped() {
+    def p as string init textFile("a b\n");
+    defer fs.remove($p);
+    def s as json.Value init json.set(specFor($p), "/top", MAX_TOP);
+    testing.assertEqual(json.asInt(begin($s).acc, "/top"), MAX_TOP);
+    testing.assertThrowsArgs("beginWith", ['{"input": "' + $p + '", "top": "10001"}'], "value");
+}
+
+func testTopOfManyWordsIsASort() {
+    def counts as map of string to int;
+    for (def i in 0..20000) {
+        $counts["w{$i}"] = $i % 97;
+    }
+    def started as int init time.unixMilliseconds(time.now());
+    def all as list of WordCount init top($counts, MAX_TOP);
+    testing.assertTrue(time.unixMilliseconds(time.now()) - $started < 5000);
+    testing.assertEqual(len($all), MAX_TOP);
+    testing.assertEqual($all[0].count, 96);
+    for (def i in 1..len($all)) {
+        def a as WordCount init $all[$i - 1];
+        def b as WordCount init $all[$i];
+        testing.assertTrue($a.count > $b.count or ($a.count == $b.count and $a.word < $b.word));
+    }
+}
+
+func testInputIsAFileOption() {
+    def k as kind.Kind init define();
+    testing.assertEqual($k.files, ["input"]);
+    testing.assertThrowsArgs("checkUploads", ['{"input": "/etc/passwd"}'], "value");
+}
+
+func checkUploads(text as string) {
+    kind.checkFiles(define(), json.decode($text), []);
 }

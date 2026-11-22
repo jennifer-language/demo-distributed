@@ -34,15 +34,21 @@ func testOtherDatagramsAreIgnored() {
     testing.assertFalse(isQuery($bad));
     testing.assertEqual(offeredAddress(bytesOf(queryText()), "1.2.3.4:5"), "");
     testing.assertEqual(
-        offeredAddress(bytesOf('{"distributed": "offer", "protocol": 1, "port": 0}'), "1.2.3.4:5"),
-        "");
-    testing.assertEqual(
         offeredAddress(
-            bytesOf('{"distributed": "offer", "protocol": 1, "port": "80"}'),
+            bytesOf('{"distributed": "offer", "protocol": ' + "{release.PROTOCOL}" +
+                ', "port": 0}'),
             "1.2.3.4:5"),
         "");
     testing.assertEqual(
-        offeredAddress(bytesOf('{"distributed": "offer", "protocol": 2, "port": 80}'), "1.2.3.4:5"),
+        offeredAddress(
+            bytesOf('{"distributed": "offer", "protocol": ' + "{release.PROTOCOL}" +
+                ', "port": "80"}'),
+            "1.2.3.4:5"),
+        "");
+    testing.assertEqual(
+        offeredAddress(
+            bytesOf('{"distributed": "offer", "protocol": 99, "port": 80}'),
+            "1.2.3.4:5"),
         "");
 }
 

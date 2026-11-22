@@ -75,6 +75,8 @@ func sumKind() {
     return Kind{
         name: "sum",
         version: "1.0.0",
+        options: ["n"],
+        files: [],
         begin: sumBegin,
         plan: sumPlan,
         work: sumWork,
@@ -331,4 +333,75 @@ func testOptionString() {
 func testOptionNamesAreEscaped() {
     testing.assertEqual(pointerToken("a/b~c"), "a~1b~0c");
     testing.assertEqual(stringOption('{"a/b": "x"}', "a/b"), "x");
+}
+
+# --- declared options, uploads, sizes -------------------------------------------
+
+func withFileOption() {
+    def k as Kind init sumKind();
+    $k.options = ["n", "input"];
+    $k.files = ["input"];
+    return $k;
+}
+
+func beginWithSpec(text as string) {
+    begin(sumKind(), json.decode($text));
+}
+
+func validateWithOptions(options as list of string, files as list of string) {
+    def k as Kind init sumKind();
+    $k.options = $options;
+    $k.files = $files;
+    validate($k);
+}
+
+func filesCheck(text as string, uploaded as list of string) {
+    checkFiles(withFileOption(), json.decode($text), $uploaded);
+}
+
+func bigWork(payload as json.Value) {
+    # 700 000 control characters: 700 KB of text, 4.2 MB once JSON-escaped.
+    def text as string init strings.replicate("\u0001", 700_000);
+    return Output{result: json.set(json.map(), "/text", $text), units: 1};
+}
+
+func bigPlan(spec as json.Value, cursor as json.Value, units as int) {
+    def p as json.Value init json.set(json.map(), "/text", strings.replicate("<", 700_000));
+    return Batch{payloads: [$p], cursor: $cursor, done: true};
+}
+
+func workTooBig() {
+    work(withWork(sumKind(), bigWork), json.map());
+}
+
+func planTooBig() {
+    plan(withPlan(sumKind(), bigPlan), spec(1), json.map(), 0);
+}
+
+func testBeginRefusesUnknownOptions() {
+    testing.assertEqual(json.asInt(begin(sumKind(), spec(3)).acc, "/total"), 0);
+    begin(sumKind(), json.decode("null"));
+    testing.assertThrowsArgs("beginWithSpec", ['{"n": 3, "digit": 100}'], "value");
+    testing.assertThrowsArgs("beginWithSpec", ['[1]'], "value");
+}
+
+func testValidateChecksOptionNames() {
+    validateWithOptions(["a", "b"], ["b"]);
+    testing.assertThrowsArgs("validateWithOptions", [["a", "a"], []], "kind");
+    testing.assertThrowsArgs("validateWithOptions", [[""], []], "kind");
+    testing.assertThrowsArgs("validateWithOptions", [["a"], ["b"]], "kind");
+}
+
+func testFileOptionsMustBeUploaded() {
+    filesCheck('{"n": 1}', ["input"]);
+    filesCheck('{"n": 1}', []);
+    # A path given as an option would be read from the master's disk.
+    testing.assertThrowsArgs("filesCheck", ['{"input": "/etc/passwd"}', []], "value");
+    # Only file options may be uploaded.
+    testing.assertThrowsArgs("filesCheck", ['{}', ["n"]], "value");
+}
+
+func testOversizedPayloadsAndResultsThrowLimit() {
+    testing.assertThrows("workTooBig", "limit");
+    testing.assertThrows("planTooBig", "limit");
 }

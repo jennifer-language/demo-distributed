@@ -76,7 +76,7 @@ func step(s as state.State, now as int) {
     }
     $s = state.grant($s, $id, "n1", 0, $now);
     def out as kind.Output init kind.work($s.kinds["pi"], $s.tasks[$id].payload);
-    $s = state.complete($s, $id, "n1", $out.result, $out.units, 2000, $now);
+    $s = state.complete($s, $id, "n1", $out.result, $out.units, 2000, $now + 2000);
     return $s;
 }
 
@@ -184,7 +184,7 @@ func checkRecoveryAfterACrashMatchesAnUninterruptedRun(b as Backend) {
         } else {
             $r = state.grant($r, $id, "n2", 0, 101);
             def out as kind.Output init kind.work($r.kinds["pi"], $r.tasks[$id].payload);
-            $r = state.complete($r, $id, "n2", $out.result, $out.units, 2000, 102);
+            $r = state.complete($r, $id, "n2", $out.result, $out.units, 2000, 2101);
         }
         $r = flush($b, $r);
         $guard = $guard + 1;
@@ -301,4 +301,54 @@ func testPacer() {
     testing.assertFalse(due($p, 10499));
     testing.assertTrue(due($p, 10500));
     testing.assertThrowsArgs("pacer", [0], "store");
+}
+
+func testLostOutputFailsTheJobNotTheMaster() {
+    def dir as string init fs.makeTempDir("", "store-test-");
+    defer fs.removeAll($dir);
+    def b as Backend init flat($dir);
+    def s as state.State init step(step(piState(36), 1), 2);
+    $s = flush($b, $s);
+    $b = save($b, state.snapshot($s), 3);
+    # The disk kept less than the snapshot says (power lost before the data).
+    fs.writeString(path.join($dir, JOBS_DIR, "j1", OUTPUT_FILE), "243F");
+    def r as state.State init recover($b, state.defaults(), piKinds(), 100);
+    testing.assertEqual(statusOfJ1($r), "failed");
+    testing.assertTrue(strings.contains($r.jobs["j1"].error, "output lost"));
+    testing.assertEqual($r.jobs["j1"].outputBytes, 4);
+    testing.assertTrue(state.isIdle($r));
+}
+
+func statusOfJ1(s as state.State) {
+    if ($s.jobs["j1"].status == state.JobStatus.Failed) {
+        return "failed";
+    }
+    return "other";
+}
+
+func testDirectoriesOfUnissuedIdsAreMovedAside() {
+    def dir as string init fs.makeTempDir("", "store-test-");
+    defer fs.removeAll($dir);
+    def b as Backend init flat($dir);
+    # An earlier life's j1 and j2; state.json is gone.
+    appendOutput($b, "j1", "old output");
+    writeResult($b, "j2", json.map({"old": 1}));
+    def s as state.State init recover($b, state.defaults(), piKinds(), 77);
+    testing.assertFalse(fs.exists(path.join($dir, JOBS_DIR, "j1")));
+    testing.assertFalse(hasResult($b, "j2"));
+    testing.assertEqual(
+        fs.readString(path.join($dir, STALE_DIR, "77", "j1", OUTPUT_FILE)),
+        "old output");
+    # The new j1 starts empty.
+    $s = state.register($s, "w", ["pi@1.0.0"], 1, 0);
+    $s = state.submit($s, "pi", 0, json.map({"digits": 6}), 0);
+    testing.assertEqual($s.jobOrder, ["j1"]);
+    testing.assertEqual(outputSize($b, "j1"), 0);
+    # A job the state knows stays where it is.
+    appendOutput($b, "j1", "new");
+    $s = state.markWritten($s, "j1", 3);
+    $b = save($b, state.snapshot($s), 80);
+    recover($b, state.defaults(), piKinds(), 90);
+    testing.assertEqual(readOutput($b, "j1"), "new");
+    testing.assertFalse(fs.exists(path.join($dir, STALE_DIR, "90")));
 }

@@ -17,8 +17,10 @@
  *
  * **Options** (`distributed submit wordcount -o input=data/web.txt -o top=20`):
  *
- *     input  the text file, UTF-8, read by the master (required)
- *     top    how many of the most frequent words the result lists (default 50)
+ *     input  the text file, UTF-8, read by the master (required); on a master it must
+ *            be uploaded with the job (`submit -f input=PATH`), `local` reads the path
+ *     top    how many of the most frequent words the result lists, at most `MAX_TOP`
+ *            (default 50)
  *
  * Tasks are planned `units` bytes wide (the master measures how many make a task of
  * the target duration), extended to the end of the line; `DEFAULT_SLICE` before a
@@ -35,6 +37,7 @@ use fs;
 use json;
 use math;
 use maps;
+use lists;
 use regex;
 use binary;
 use strings;
@@ -63,6 +66,11 @@ export def const MAX_SLICE as int init 1_048_576;
  */
 export def const DEFAULT_TOP as int init 50;
 
+/**
+ * The longest list of most frequent words a job may ask for.
+ */
+export def const MAX_TOP as int init 10_000;
+
 # Pending results gathered before they are folded into the totals.
 def const FOLD_AT as int init 8;
 
@@ -87,6 +95,8 @@ export func define() {
     return kind.Kind{
         name: "wordcount",
         version: "1.0.0",
+        options: ["input", "top"],
+        files: ["input"],
         begin: begin,
         plan: plan,
         work: work,
@@ -120,16 +130,26 @@ export func countWords(text as string) {
  * @return {list of WordCount} the top `n`
  */
 export func top(counts as map of string to int, n as int) {
-    # One pass, keeping only the best n: a full sort of every word (tens of
-    # thousands) to read off a few dozen costs far more.
     def best as list of WordCount;
     if ($n <= 0) {
         return $best;
     }
+    # The words grouped by count: two native sorts (the counts, then each group's
+    # words) instead of a comparison callback per pair.
+    def byCount as map of int to list of string;
     for (def w in $counts) {
-        def wc as WordCount init WordCount{word: $w, count: $counts[$w]};
-        if (len($best) < $n or ahead($wc, $best[len($best) - 1])) {
-            $best = ranked($best, $wc, $n);
+        def c as int init $counts[$w];
+        if (not maps.has($byCount, $c)) {
+            $byCount[$c] = [];
+        }
+        $byCount[$c][] = $w;
+    }
+    for (def c in lists.reverse(lists.sort(maps.keys($byCount)))) {
+        for (def w in lists.sort($byCount[$c])) {
+            if (len($best) >= $n) {
+                return $best;
+            }
+            $best[] = WordCount{word: $w, count: $c};
         }
     }
     return $best;
@@ -143,8 +163,8 @@ func begin(spec as json.Value) {
         throw Error{kind: "value", message: "wordcount: option input (the text file) is required"};
     }
     def topN as int init kind.optionInt($spec, "top", DEFAULT_TOP);
-    if ($topN < 0) {
-        throw Error{kind: "value", message: "wordcount: option top must not be negative"};
+    if ($topN < 0 or $topN > MAX_TOP) {
+        throw Error{kind: "value", message: "wordcount: option top is 0 to {MAX_TOP}"};
     }
     if (not fs.exists($input)) {
         throw Error{kind: "value", message: "wordcount: input " + $input + " does not exist"};
@@ -325,29 +345,4 @@ func writeCounts(doc as json.Value, counts as map of string to int) {
     def out as json.Value init json.set($doc, "/vocab", json.list(maps.keys($counts)));
     $out = json.set($out, "/freq", json.list(maps.values($counts)));
     return $out;
-}
-
-# Whether `a` ranks before `b`: more occurrences, then alphabetical.
-func ahead(a as WordCount, b as WordCount) {
-    if ($a.count != $b.count) {
-        return $a.count > $b.count;
-    }
-    return $a.word < $b.word;
-}
-
-# `best` (ranked, at most n long) with `wc` put in its place, cut back to n.
-func ranked(best as list of WordCount, wc as WordCount, n as int) {
-    def out as list of WordCount;
-    def placed as bool init false;
-    for (def x in $best) {
-        if (not $placed and ahead($wc, $x)) {
-            $out[] = $wc;
-            $placed = true;
-        }
-        $out[] = $x;
-    }
-    if (not $placed) {
-        $out[] = $wc;
-    }
-    return $out[..math.min($n, len($out))];
 }
