@@ -798,32 +798,50 @@ export func heartbeat(s as State, nodeId as string, now as int) {
  *     resuming a draining node
  */
 export func control(s as State, nodeId as string, action as string, now as int) {
-    def n as Node init node($s, $nodeId);
-    if ($n.status == NodeStatus.Gone) {
-        fail("node " + $nodeId + " is gone");
+    def problem as string init controlError($s, $nodeId, $action);
+    if ($problem != "") {
+        fail($problem);
     }
     $s.nodes[$nodeId].lastSeenMs = $now;
     match ($action) {
-        when "pause" {
-            if ($n.status == NodeStatus.Draining) {
-                fail("node " + $nodeId + " is draining");
-            }
-            $s.nodes[$nodeId].status = NodeStatus.Paused;
-        }
-        when "resume" {
-            if ($n.status == NodeStatus.Draining) {
-                fail("node " + $nodeId + " is draining");
-            }
-            $s.nodes[$nodeId].status = NodeStatus.Active;
-        }
+        when "pause" { $s.nodes[$nodeId].status = NodeStatus.Paused; }
+        when "resume" { $s.nodes[$nodeId].status = NodeStatus.Active; }
         when "drain" {
             $s.nodes[$nodeId].status = NodeStatus.Draining;
             $s = settleDrain($s, $nodeId);
         }
         when "leave" { $s = nodeGone($s, $nodeId, "node left", $now); }
-        else { fail("unknown action " + $action); }
     }
     return $s;
+}
+
+/**
+ * Why `control` would refuse an action, or "" when it would apply it: the query to
+ * ask before the mutation.
+ * @param s {State} the state
+ * @param nodeId {string} the node
+ * @param action {string} the action
+ * @return {string} the reason, or ""
+ */
+export func controlError(s as State, nodeId as string, action as string) {
+    if (not maps.has($s.nodes, $nodeId)) {
+        return "unknown node " + $nodeId;
+    }
+    def st as NodeStatus init $s.nodes[$nodeId].status;
+    if ($st == NodeStatus.Gone) {
+        return "node " + $nodeId + " is gone";
+    }
+    match ($action) {
+        when "pause", "resume" {
+            if ($st == NodeStatus.Draining) {
+                return "node " + $nodeId + " is draining";
+            }
+        }
+        when "drain", "leave" {
+        }
+        else { return "unknown action " + $action; }
+    }
+    return "";
 }
 
 # --- leases and results ---------------------------------------------------------

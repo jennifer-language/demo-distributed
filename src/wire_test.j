@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: LGPL-3.0-only
+# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
+# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-capability: net
+#
+# White-box tests for wire.j over a real loopback connection. A helper task plays
+# the peer: it accepts one connection and runs a script. Run with:
+#
+#     jennifer test src/wire_test.j
+
+use testing;
+use task;
+use binary;
+use strings;
+use encoding;
+
+# Accept one connection and echo every message back until the client closes.
+func echoPeer(l as net.Listener) {
+    return spawn {
+        def c as net.Conn init net.accept($l);
+        def going as bool init true;
+        while ($going) {
+            try {
+                send($c, receive($c, proto.MAX_FRAME), proto.MAX_FRAME);
+            } catch (e) {
+                $going = false;
+            }
+        }
+        closeQuietly($c);
+        return true;
+    };
+}
+
+# Accept one connection and write raw bytes to it, then close.
+func rawPeer(l as net.Listener, data as bytes) {
+    return spawn {
+        def c as net.Conn init net.accept($l);
+        net.writeBytes($c, $data);
+        closeQuietly($c);
+        return true;
+    };
+}
+
+func receiveFrom(data as bytes, cap as int) {
+    def l as net.Listener init net.listen("127.0.0.1:0");
+    def peer as task of bool init rawPeer($l, $data);
+    def c as net.Conn init net.connect(net.address($l));
+    defer net.close($l);
+    defer closeQuietly($c);
+    defer task.wait($peer);
+    receive($c, $cap);
+}
+
+func header(n as int) {
+    def h as bytes;
+    $h[] = ($n >> 24) & 0xff;
+    $h[] = ($n >> 16) & 0xff;
+    $h[] = ($n >> 8) & 0xff;
+    $h[] = $n & 0xff;
+    return $h;
+}
+
+func testMessagesCrossAConnection() {
+    def l as net.Listener init net.listen("127.0.0.1:0");
+    defer net.close($l);
+    def peer as task of bool init echoPeer($l);
+    def c as net.Conn init net.connect(net.address($l));
+    def big as string init strings.replicate("x", 100000);
+    def msgs as list of proto.Msg init [
+        proto.Msg.Heartbeat,
+        proto.Msg.Lease{queues: ["pi", "wordcount"]},
+        proto.Msg.Refused{reason: $big}
+    ];
+    for (def m in $msgs) {
+        testing.assertEqual(ask($c, $m, proto.MAX_FRAME), $m);
+    }
+    closeQuietly($c);
+    testing.assertTrue(task.wait($peer));
+}
+
+func testOversizedFrameIsRefusedBeforeReading() {
+    testing.assertThrowsArgs("receiveFrom", [header(1000), 999], "limit");
+}
+
+func testPeerClosingMidFrameIsClosed() {
+    def data as bytes init binary.concat(header(50), encoding.encode("utf-8", '"Heart'));
+    testing.assertThrowsArgs("receiveFrom", [$data, proto.MAX_FRAME], "closed");
+    testing.assertThrowsArgs("receiveFrom", [binary.make(2), proto.MAX_FRAME], "closed");
+}
+
+func testGarbageIsAProtocolError() {
+    def data as bytes init binary.concat(header(5), encoding.encode("utf-8", "hello"));
+    testing.assertThrowsArgs("receiveFrom", [$data, proto.MAX_FRAME], "proto");
+}
+
+func testSendRespectsTheCap() {
+    def l as net.Listener init net.listen("127.0.0.1:0");
+    defer net.close($l);
+    def peer as task of bool init echoPeer($l);
+    def c as net.Conn init net.connect(net.address($l));
+    def caught as string init "";
+    try {
+        send($c, proto.Msg.Refused{reason: "far too long"}, 5);
+    } catch (e) {
+        $caught = $e.kind;
+    }
+    testing.assertEqual($caught, "limit");
+    closeQuietly($c);
+    task.wait($peer);
+}

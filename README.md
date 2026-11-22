@@ -5,9 +5,8 @@ demo of it. A **master** schedules tasks from priority queues; **workers** find 
 master on the local network, take tasks for the queues they serve and return results;
 the master combines them into each job's result.
 
-> **Status: under construction.** The scheduler core and the two demo job kinds
-> work and can be run in one process (`distributed local`); the networked master and
-> workers follow.
+> **Status: under construction.** Master, workers and job submission work over the
+> network; the master's terminal UI follows (it logs lines for now).
 
 ## Job kinds
 
@@ -35,10 +34,19 @@ binary (networking is not available on `jennifer-tiny`).
 ./bin/distributed worker --slots 4            # finds the master by UDP broadcast
 ./bin/distributed worker --master 10.0.0.5    # or is told where it is
 ./bin/distributed submit pi --priority 5      # add a job
+./bin/distributed submit pi -o digits=1000 --wait     # ... and wait for its result
+./bin/distributed submit wordcount -f input=book.txt -w   # upload the text with the job
 ./bin/distributed local pi -o digits=96       # run a job in this process
 ./bin/distributed local wordcount -o input=book.txt -o top=10
 ./bin/distributed --help                      # every option of every role
 ```
+
+Workers find the master by UDP broadcast (port 7401) unless given `--master`; the
+master serves on TCP port 7400. A worker runs one task per slot (`--slots`, one per
+CPU by default). Stop a worker with Ctrl-C: it finishes the tasks it holds, then
+leaves; a second Ctrl-C leaves at once. The master keeps its state in `var/` (or
+`--data`) and picks up where it stopped after a restart; each job's output and
+result are in `var/jobs/<id>/`.
 
 The shared secret is taken from `--token` or the `DISTRIBUTED_TOKEN` environment
 variable.

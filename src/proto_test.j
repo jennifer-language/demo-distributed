@@ -78,8 +78,24 @@ func everyMessage() {
         Msg.Result{taskId: "j1.0", result: json.decode("null"), units: 8, computeMs: 1500},
         Msg.Failed{taskId: "j1.0", errorKind: "limit", message: "too big"},
         Msg.Ack{accepted: false},
-        Msg.Submit{kind: "pi", priority: -5, spec: json.map()},
+        Msg.Submit{
+            kind: "pi",
+            priority: -5,
+            spec: json.map(),
+            files: json.decode('{"input": "text"}')
+        },
         Msg.Accepted{jobId: "j7"},
+        Msg.Query{jobId: "j7"},
+        Msg.Report{
+            jobId: "j7",
+            kind: "pi",
+            status: "Running",
+            planned: 9,
+            done: 4,
+            progress: "4 of 9",
+            error: "",
+            result: json.decode("null")
+        },
         Msg.Problem{errorKind: "state", message: "unknown kind"}
     ];
 }
@@ -88,7 +104,7 @@ func everyMessage() {
 
 func testEveryMessageRoundTrips() {
     def all as list of Msg init everyMessage();
-    testing.assertEqual(len($all), 17);
+    testing.assertEqual(len($all), 19);
     for (def m in $all) {
         testing.assertEqual(roundTrip($m), $m);
     }
@@ -163,7 +179,8 @@ func testDecodeIgnoresUnknownFields() {
 }
 
 func testPayloadMayBeAnyJson() {
-    def m as Msg init decodeText('{"Submit": {"kind": "pi", "priority": 0, "spec": null}}');
+    def m as Msg init decodeText('{"Submit": {"kind": "pi", "priority": 0, "spec": null, ' +
+        '"files": {}}}');
     match ($m) {
         when Submit(s) { testing.assertTrue(json.isNull($s.spec)); }
         else { testing.assertEqual(name($m), "Submit"); }
@@ -202,4 +219,15 @@ func testIsAction() {
         testing.assertTrue(isAction($a));
     }
     testing.assertFalse(isAction("Pause"));
+}
+
+func testSubmitFilesMustBeTextByName() {
+    testing.assertThrowsArgs(
+        "decodeText",
+        ['{"Submit": {"kind": "k", "priority": 0, "spec": {}, "files": []}}'],
+        "proto");
+    testing.assertThrowsArgs(
+        "decodeText",
+        ['{"Submit": {"kind": "k", "priority": 0, "spec": {}, "files": {"a": 1}}}'],
+        "proto");
 }

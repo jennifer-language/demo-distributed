@@ -10,16 +10,16 @@
  *     distributed submit  KIND [options]     add a job to a running master
  *     distributed local   KIND [options]     run a job in this process, no network
  *
- * This module turns `argv` into one validated configuration struct per role
- * (`MasterConfig`, `WorkerConfig`, `SubmitConfig`) and hands it to the role. Parsing
- * and validation are pure, so every rule here is tested without starting anything.
+ * This module turns `argv` into one validated configuration struct per role (from
+ * `config`) and hands it to the role. Parsing and validation are pure, so every rule
+ * here is tested without starting anything.
  *
  * Every bad command line ends the same way: one line on stderr naming the problem and
  * exit status `EXIT_USAGE`. `--help` and `--version` print to stdout and exit 0.
  *
  * The shared secret is read from `--token`, else from the environment variable named
- * by `TOKEN_ENV`; a flag on the command line is visible to other users in the process
- * list, so the environment is the better place for a real secret.
+ * by `config.TOKEN_ENV`; a flag on the command line is visible to other users in the
+ * process list, so the environment is the better place for a real secret.
  * @module cli
  * @author mplx <jennifer@mplx.dev>
  * @license LGPL-3.0-only
@@ -36,138 +36,17 @@ use convert;
 
 import "args.j";
 import "./release.j" as release;
+import "./config.j" as config;
 import "./kind.j" as kind;
 import "./kinds.j" as kinds;
-
-/**
- * The master's default TCP port for workers and `submit`.
- */
-export def const DEFAULT_PORT as int init 7400;
-
-/**
- * The default UDP port the master answers discovery queries on.
- */
-export def const DEFAULT_DISCOVERY_PORT as int init 7401;
-
-/**
- * The master's default data directory, relative to the working directory.
- */
-export def const DEFAULT_DATA_DIR as string init "var";
-
-/**
- * The default upper bound, in milliseconds, between two saves of the master's state.
- */
-export def const DEFAULT_PERSIST_MS as int init 500;
-
-/**
- * The default target duration of one task, in milliseconds. Tasks are sized so that
- * compute time dominates the fixed per-task overhead.
- */
-export def const DEFAULT_TASK_MS as int init 2000;
-
-/**
- * The most slots one worker may run.
- */
-export def const MAX_SLOTS as int init 1024;
-
-/**
- * The range a job's priority must lie in, both ends included. Higher runs first.
- */
-export def const MIN_PRIORITY as int init -100;
-
-/**
- * The upper end of the priority range.
- */
-export def const MAX_PRIORITY as int init 100;
-
-/**
- * The environment variable holding the shared secret when `--token` is not given.
- */
-export def const TOKEN_ENV as string init "DISTRIBUTED_TOKEN";
+import "./master.j" as master;
+import "./worker.j" as worker;
+import "./client.j" as client;
 
 /**
  * The exit status for a command line that cannot be run.
  */
 export def const EXIT_USAGE as int init 2;
-
-/**
- * The exit status of a role that this build does not implement yet.
- */
-export def const EXIT_UNAVAILABLE as int init 3;
-
-/**
- * How a master is run.
- * @field dataDir {string} where state, job inputs and results are kept
- * @field port {int} TCP port for workers and `submit`; 0 picks a free one
- * @field discoveryPort {int} UDP port answering discovery; 0 turns discovery off
- * @field headless {bool} log lines instead of the full-screen UI
- * @field exitWhenDone {bool} stop once no job is queued or running
- * @field persistMs {int} upper bound between two state saves, milliseconds
- * @field taskMs {int} target duration of one task, milliseconds
- * @field token {string} shared secret workers must prove; "" for none
- */
-export def struct MasterConfig {
-    dataDir as string,
-    port as int,
-    discoveryPort as int,
-    headless as bool,
-    exitWhenDone as bool,
-    persistMs as int,
-    taskMs as int,
-    token as string
-};
-
-/**
- * How a worker is run.
- * @field master {string} the master's `host:port`; "" to discover it
- * @field slots {int} tasks run at once; 0 means one per CPU
- * @field queues {list of string} the queues to serve; empty means every kind built in
- * @field name {string} the node name shown on the master; "" for the host name
- * @field discoveryPort {int} UDP port discovery queries are sent to
- * @field token {string} shared secret; "" for none
- */
-export def struct WorkerConfig {
-    master as string,
-    slots as int,
-    queues as list of string,
-    name as string,
-    discoveryPort as int,
-    token as string
-};
-
-/**
- * One job to submit.
- * @field kind {string} the job kind, which is also its queue
- * @field priority {int} higher runs first, within `MIN_PRIORITY`..`MAX_PRIORITY`
- * @field options {map of string to string} the kind's own options, from `--option key=value`
- * @field master {string} the master's `host:port`; "" to discover it
- * @field discoveryPort {int} UDP port discovery queries are sent to
- * @field token {string} shared secret; "" for none
- */
-export def struct SubmitConfig {
-    kind as string,
-    priority as int,
-    options as map of string to string,
-    master as string,
-    discoveryPort as int,
-    token as string
-};
-
-/**
- * A job run in this process (`distributed local`).
- * @field kind {string} the job kind
- * @field options {map of string to string} the kind's options, from `--option key=value`
- * @field units {int} size budget per task, 0 for the kind's default
- * @field maxTasks {int} stop after this many tasks, 0 for no limit
- * @field output {string} file for the job's output text; "" prints it to stdout
- */
-export def struct LocalConfig {
-    kind as string,
-    options as map of string to string,
-    units as int,
-    maxTasks as int,
-    output as string
-};
 
 # --- the parser ---------------------------------------------------------------
 
@@ -191,18 +70,18 @@ func masterParser() {
     def p as args.Parser init args.parser(
         release.NAME + " master",
         "run the scheduler and its terminal UI");
-    $p = args.flag($p, "data", "d", DEFAULT_DATA_DIR, "data directory");
+    $p = args.flag($p, "data", "d", config.DEFAULT_DATA_DIR, "data directory");
     $p = args.intFlag(
         $p,
         "port",
         "p",
-        DEFAULT_PORT,
+        config.DEFAULT_PORT,
         "TCP port for workers and submit (0: any free port)");
     $p = args.intFlag(
         $p,
         "discovery-port",
         "",
-        DEFAULT_DISCOVERY_PORT,
+        config.DEFAULT_DISCOVERY_PORT,
         "UDP discovery port (0: no discovery)");
     $p = args.boolFlag($p, "headless", "", "log lines instead of the terminal UI");
     $p = args.boolFlag($p, "exit-when-done", "", "stop once no job is queued or running");
@@ -210,10 +89,10 @@ func masterParser() {
         $p,
         "persist-ms",
         "",
-        DEFAULT_PERSIST_MS,
+        config.DEFAULT_PERSIST_MS,
         "most milliseconds between two state saves");
-    $p = args.intFlag($p, "task-ms", "", DEFAULT_TASK_MS, "target milliseconds per task");
-    $p = args.flag($p, "token", "", "", "shared secret (default: $" + TOKEN_ENV + ")");
+    $p = args.intFlag($p, "task-ms", "", config.DEFAULT_TASK_MS, "target milliseconds per task");
+    $p = args.flag($p, "token", "", "", "shared secret (default: $" + config.TOKEN_ENV + ")");
     return $p;
 }
 
@@ -225,8 +104,13 @@ func workerParser() {
     $p = args.intFlag($p, "slots", "s", 0, "tasks run at once (0: one per CPU)");
     $p = args.flag($p, "queues", "q", "", "comma-separated queues to serve (default: all)");
     $p = args.flag($p, "name", "n", "", "node name (default: host name)");
-    $p = args.intFlag($p, "discovery-port", "", DEFAULT_DISCOVERY_PORT, "UDP discovery port");
-    $p = args.flag($p, "token", "", "", "shared secret (default: $" + TOKEN_ENV + ")");
+    $p = args.intFlag(
+        $p,
+        "discovery-port",
+        "",
+        config.DEFAULT_DISCOVERY_PORT,
+        "UDP discovery port");
+    $p = args.flag($p, "token", "", "", "shared secret (default: $" + config.TOKEN_ENV + ")");
     return $p;
 }
 
@@ -237,9 +121,20 @@ func submitParser() {
     $p = args.positional($p, "kind", "job kind (its queue)");
     $p = args.intFlag($p, "priority", "P", 0, "priority, higher first");
     $p = args.listFlag($p, "option", "o", "kind option key=value (repeatable)");
+    $p = args.listFlag(
+        $p,
+        "file",
+        "f",
+        "upload a file as option key: key=path (repeatable; .gz is unpacked)");
+    $p = args.boolFlag($p, "wait", "w", "wait for the job to end and print its result");
     $p = args.flag($p, "master", "m", "", "master host[:port] (default: discover by broadcast)");
-    $p = args.intFlag($p, "discovery-port", "", DEFAULT_DISCOVERY_PORT, "UDP discovery port");
-    $p = args.flag($p, "token", "", "", "shared secret (default: $" + TOKEN_ENV + ")");
+    $p = args.intFlag(
+        $p,
+        "discovery-port",
+        "",
+        config.DEFAULT_DISCOVERY_PORT,
+        "UDP discovery port");
+    $p = args.flag($p, "token", "", "", "shared secret (default: $" + config.TOKEN_ENV + ")");
     return $p;
 }
 
@@ -260,7 +155,7 @@ func localParser() {
 /**
  * The master's configuration from a parse of `distributed master ...`.
  * @param r {args.Result} the parse result of the `master` subcommand
- * @param envToken {string} the value of `TOKEN_ENV`, "" if unset
+ * @param envToken {string} the value of `config.TOKEN_ENV`, "" if unset
  * @return {MasterConfig} the validated configuration
  * @throws {Error} kind "cli" for a value out of range
  */
@@ -269,7 +164,7 @@ export func masterConfig(r as args.Result, envToken as string) {
     if ($dataDir == "") {
         fail("--data must not be empty");
     }
-    return MasterConfig{
+    return config.MasterConfig{
         dataDir: $dataDir,
         port: checkPort("--port", args.asInt($r, "port"), true),
         discoveryPort: checkPort("--discovery-port", args.asInt($r, "discovery-port"), true),
@@ -284,14 +179,14 @@ export func masterConfig(r as args.Result, envToken as string) {
 /**
  * A worker's configuration from a parse of `distributed worker ...`.
  * @param r {args.Result} the parse result of the `worker` subcommand
- * @param envToken {string} the value of `TOKEN_ENV`, "" if unset
+ * @param envToken {string} the value of `config.TOKEN_ENV`, "" if unset
  * @return {WorkerConfig} the validated configuration
  * @throws {Error} kind "cli" for a bad address, slot count or queue list
  */
 export func workerConfig(r as args.Result, envToken as string) {
-    return WorkerConfig{
+    return config.WorkerConfig{
         master: masterAddress(args.asString($r, "master")),
-        slots: checkRange("--slots", args.asInt($r, "slots"), 0, MAX_SLOTS),
+        slots: checkRange("--slots", args.asInt($r, "slots"), 0, config.MAX_SLOTS),
         queues: queueList(args.asString($r, "queues")),
         name: args.asString($r, "name"),
         discoveryPort: checkPort("--discovery-port", args.asInt($r, "discovery-port"), false),
@@ -302,7 +197,7 @@ export func workerConfig(r as args.Result, envToken as string) {
 /**
  * A job submission from a parse of `distributed submit KIND ...`.
  * @param r {args.Result} the parse result of the `submit` subcommand
- * @param envToken {string} the value of `TOKEN_ENV`, "" if unset
+ * @param envToken {string} the value of `config.TOKEN_ENV`, "" if unset
  * @return {SubmitConfig} the validated submission
  * @throws {Error} kind "cli" for a bad kind, priority, option or address
  */
@@ -312,10 +207,16 @@ export func submitConfig(r as args.Result, envToken as string) {
         fail("kind \"" + $kindName + "\" is not a kind name: a lowercase letter, then " +
             "lowercase letters or digits");
     }
-    return SubmitConfig{
+    return config.SubmitConfig{
         kind: $kindName,
-        priority: checkRange("--priority", args.asInt($r, "priority"), MIN_PRIORITY, MAX_PRIORITY),
+        priority: checkRange(
+            "--priority",
+            args.asInt($r, "priority"),
+            config.MIN_PRIORITY,
+            config.MAX_PRIORITY),
         options: optionMap(args.asList($r, "option")),
+        files: fileMap(args.asList($r, "file"), optionMap(args.asList($r, "option"))),
+        wait: args.asBool($r, "wait"),
         master: masterAddress(args.asString($r, "master")),
         discoveryPort: checkPort("--discovery-port", args.asInt($r, "discovery-port"), false),
         token: pickToken($r, $envToken)
@@ -334,7 +235,7 @@ export func localConfig(r as args.Result) {
         fail("unknown kind \"" + $kindName + "\"; this build has: " +
             strings.join(maps.keys(kinds.registry()), ", "));
     }
-    return LocalConfig{
+    return config.LocalConfig{
         kind: $kindName,
         options: optionMap(args.asList($r, "option")),
         units: checkRange("--units", args.asInt($r, "units"), 0, math.MAX_INT),
@@ -349,7 +250,7 @@ export func localConfig(r as args.Result) {
  * @param c {LocalConfig} what to run
  * @return {int} the exit status: 0, or 1 when the job failed
  */
-export func runLocal(c as LocalConfig) {
+export func runLocal(c as config.LocalConfig) {
     def run as kind.LocalRun;
     try {
         $run = kind.runLocal(
@@ -374,7 +275,7 @@ export func runLocal(c as LocalConfig) {
 }
 
 /**
- * Normalise a master address to `host:port`, adding `DEFAULT_PORT` when none is
+ * Normalise a master address to `host:port`, adding `config.DEFAULT_PORT` when none is
  * given. IPv6 literals are written in brackets (`[::1]:7400`, `[::1]`). An empty
  * address stays empty: it means "discover the master".
  * @param addr {string} `host`, `host:port`, `[v6]` or `[v6]:port`
@@ -422,7 +323,7 @@ export func masterAddress(addr as string) {
         fail("--master \"" + $addr + "\": no host");
     }
     if (not $hasPort) {
-        return $host + ":" + convert.toString(DEFAULT_PORT);
+        return $host + ":" + convert.toString(config.DEFAULT_PORT);
     }
     return $host + ":" + convert.toString(checkPort("--master port", parsePort($port), false));
 }
@@ -456,15 +357,21 @@ export func main(argv as list of string) {
         return EXIT_USAGE;
     }
     def envToken as string init "";
-    if (os.hasEnv(TOKEN_ENV)) {
-        $envToken = os.getEnv(TOKEN_ENV);
+    if (os.hasEnv(config.TOKEN_ENV)) {
+        $envToken = os.getEnv(config.TOKEN_ENV);
     }
+    # Validate first, inside the try; run outside it, so a role's own errors are not
+    # mistaken for a bad command line.
+    def mc as config.MasterConfig;
+    def wc as config.WorkerConfig;
+    def sc as config.SubmitConfig;
+    def lc as config.LocalConfig;
     try {
         match ($r.command) {
-            when "master" { masterConfig($r, $envToken); }
-            when "worker" { workerConfig($r, $envToken); }
-            when "submit" { submitConfig($r, $envToken); }
-            when "local" { return runLocal(localConfig($r)); }
+            when "master" { $mc = masterConfig($r, $envToken); }
+            when "worker" { $wc = workerConfig($r, $envToken); }
+            when "submit" { $sc = submitConfig($r, $envToken); }
+            when "local" { $lc = localConfig($r); }
         }
     } catch (e) {
         if ($e.kind != "cli" and $e.kind != "args") {
@@ -472,8 +379,12 @@ export func main(argv as list of string) {
         }
         return usageError($e.message);
     }
-    io.eprintf("%s %s: not implemented yet\n", release.NAME, $r.command);
-    return EXIT_UNAVAILABLE;
+    match ($r.command) {
+        when "master" { return master.main($mc); }
+        when "worker" { return worker.main($wc); }
+        when "submit" { return client.main($sc); }
+        else { return runLocal($lc); }
+    }
 }
 
 # --- helpers ------------------------------------------------------------------
@@ -533,6 +444,27 @@ func queueList(text as string) {
             }
         }
         $out[] = $q;
+    }
+    return $out;
+}
+
+# `--file key=path`: the key is the option the master will set to its copy, so it
+# must not also be given with `--option`, and must be a plain name (it becomes a file
+# name on the master).
+func fileMap(items as list of string, options as map of string to string) {
+    def out as map of string to string init optionMap($items);
+    for (def key in $out) {
+        if (maps.has($options, $key)) {
+            fail("--file " + $key + " is also given as --option");
+        }
+        if (strings.trimSet(
+            $key,
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != "") {
+            fail("--file " + $key + ": the key must be letters, digits, - or _");
+        }
+        if ($out[$key] == "") {
+            fail("--file " + $key + ": no path");
+        }
     }
     return $out;
 }

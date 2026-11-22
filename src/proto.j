@@ -25,8 +25,15 @@
  *
  * then, on a control connection: `Heartbeat` and `Control` from the worker, `Control`
  * from the master; on a slot connection: `Lease` -> `Task` | `Idle`, `Result` |
- * `Failed` -> `Ack`; on a client connection: `Submit` -> `Accepted` | `Problem`.
+ * `Failed` -> `Ack`; on a client connection: `Submit` -> `Accepted` | `Problem`, and
+ * `Query` -> `Report` | `Problem` (a job's progress and, once finished, its result).
  * `Problem` answers any request the master cannot serve.
+ *
+ * **Uploads.** `Submit.files` is an object of input files, name to UTF-8 text. The
+ * master stores each in the job's input directory and sets the job option of the
+ * same name to the stored file's path, so a kind reading `-o input=...` reads the
+ * upload. Client connections take frames up to `MAX_UPLOAD`; everything else is
+ * capped at `MAX_FRAME`.
  *
  * **Proof.** With a shared secret configured, `proof` is the hex HMAC-SHA256 of the
  * challenge's nonce keyed with the secret; without one it is "". The secret itself
@@ -59,6 +66,11 @@ export def const HEADER_BYTES as int init 4;
 export def const MAX_FRAME as int init 4_194_304;
 
 /**
+ * The cap on one frame from a client (`submit`), which may carry input files: 64 MiB.
+ */
+export def const MAX_UPLOAD as int init 67_108_864;
+
+/**
  * The actions a `Control` message may carry.
  */
 export def const ACTIONS as list of string init ["pause", "resume", "drain", "leave"];
@@ -81,8 +93,19 @@ export def enum Msg {
     Result{taskId as string, result as json.Value, units as int, computeMs as int},
     Failed{taskId as string, errorKind as string, message as string},
     Ack{accepted as bool},
-    Submit{kind as string, priority as int, spec as json.Value},
+    Submit{kind as string, priority as int, spec as json.Value, files as json.Value},
     Accepted{jobId as string},
+    Query{jobId as string},
+    Report{
+        jobId as string,
+        kind as string,
+        status as string,
+        planned as int,
+        done as int,
+        progress as string,
+        error as string,
+        result as json.Value
+    },
     Problem{errorKind as string, message as string}
 };
 
@@ -255,10 +278,24 @@ export func fromJson(doc as json.Value) {
             return Msg.Submit{
                 kind: strField($doc, $name, "kind"),
                 priority: intField($doc, $name, "priority"),
-                spec: valueField($doc, $name, "spec")
+                spec: valueField($doc, $name, "spec"),
+                files: filesField($doc, $name, "files")
             };
         }
         when "Accepted" { return Msg.Accepted{jobId: strField($doc, $name, "jobId")}; }
+        when "Query" { return Msg.Query{jobId: strField($doc, $name, "jobId")}; }
+        when "Report" {
+            return Msg.Report{
+                jobId: strField($doc, $name, "jobId"),
+                kind: strField($doc, $name, "kind"),
+                status: strField($doc, $name, "status"),
+                planned: intField($doc, $name, "planned"),
+                done: intField($doc, $name, "done"),
+                progress: strField($doc, $name, "progress"),
+                error: strField($doc, $name, "error"),
+                result: valueField($doc, $name, "result")
+            };
+        }
         when "Problem" {
             return Msg.Problem{
                 errorKind: strField($doc, $name, "errorKind"),
@@ -364,6 +401,23 @@ func boolField(doc as json.Value, msg as string, name as string) {
 
 func strListField(doc as json.Value, msg as string, name as string) {
     return field.getStrings($doc, "/" + $msg + "/" + $name, "proto");
+}
+
+func filesField(doc as json.Value, msg as string, name as string) {
+    def files as json.Value init field.getValue($doc, "/" + $msg + "/" + $name, "proto");
+    if (json.typeOf($files) != "map") {
+        fail($msg + ": files must be an object of name to text");
+    }
+    for (def k in json.keys($files)) {
+        if (json.typeOf($files, "/" + pointerToken($k)) != "string") {
+            fail($msg + ": file " + $k + " must be text");
+        }
+    }
+    return $files;
+}
+
+func pointerToken(key as string) {
+    return strings.replace(strings.replace($key, "~", "~0"), "/", "~1");
 }
 
 func valueField(doc as json.Value, msg as string, name as string) {
