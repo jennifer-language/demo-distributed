@@ -3,8 +3,8 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
 #
 # The full gate, as CI runs it: version consistency, formatting, lint (zero findings,
-# info level included) and every test suite. Exits non-zero if any step fails, after
-# running them all.
+# info level included), every test suite, then the end-to-end smoke run
+# (scripts/smoke.sh; SKIP_SMOKE=1 leaves it out). Exits non-zero if any step fails.
 #
 #     sh scripts/check.sh
 #
@@ -22,7 +22,7 @@ fail() {
 }
 
 # Every Jennifer source file of the project: modules, tests, the launcher.
-sources=$(find src -name '*.j' | sort)
+sources=$(find src scripts -name '*.j' | sort)
 sources="$sources bin/distributed"
 
 echo "== interpreter: $($jennifer version)"
@@ -59,6 +59,13 @@ for t in $(find src -name '*_test.j' | sort); do
         fail "$t ($(echo "$out" | tail -n1))"
     fi
 done
+
+if [ "${SKIP_SMOKE:-0}" = 1 ]; then
+    echo "== smoke skipped (SKIP_SMOKE=1)"
+elif [ $status -eq 0 ]; then
+    echo "== smoke"
+    sh scripts/smoke.sh || fail "smoke"
+fi
 
 if [ $status -eq 0 ]; then
     echo "== all checks passed"

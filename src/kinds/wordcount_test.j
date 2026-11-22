@@ -195,3 +195,19 @@ func testTopOption() {
 func testDefinitionIsValid() {
     testing.assertEqual(kind.ref(kind.validate(define())), "wordcount@1.0.0");
 }
+
+func testWideBudgetStillEndsSlicesAtLineEnds() {
+    # A measured budget can exceed the widest slice; slices must still end at line
+    # ends and stay under MAX_SLICE (a 1-byte search window once reported a
+    # "line longer than" error here).
+    def text as string init strings.replicate("a short line of text\n", 120000);
+    def p as string init textFile($text);
+    defer fs.remove($p);
+    def parts as list of string init slices($p, MAX_SLICE * 4);
+    testing.assertTrue(len($parts) >= 4);
+    for (def part in $parts) {
+        testing.assertTrue(strings.endsWith($part, "\n"));
+        testing.assertTrue(encoding.lenBytes($part) <= MAX_SLICE);
+    }
+    testing.assertEqual(strings.join($parts, ""), $text);
+}

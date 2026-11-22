@@ -42,4 +42,7 @@ jobs:
           echo "jennifer main @ $(git rev-parse --short HEAD)"
 
       - name: Check
+        # Forgejo's runner is a small shared host: the smoke run gets twice the time.
+        env:
+          SMOKE_SLOW: ${{ github.server_url != 'https://github.com' && '2' || '1' }}
         run: sh scripts/check.sh

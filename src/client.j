@@ -226,23 +226,87 @@ func submitAndFollow(c as config.SubmitConfig) {
     if (not $c.wait) {
         return 0;
     }
-    def r as JobReport init query($conn, $id);
-    def last as string init "";
-    while (isOpen($r)) {
-        def line as string init "{$r.status}: {$r.done}/{$r.planned} tasks, {$r.progress}";
-        if ($line != $last) {
-            io.eprintf("%s %s\n", $id, $line);
-            $last = $line;
-        }
-        time.sleep(time.fromMilliseconds(500));
-        $r = query($conn, $id);
-    }
+    def r as JobReport init follow($address, $c.token, $conn, $id);
     if ($r.status != "Finished") {
         io.eprintf("%s %s: %s\n", $id, $r.status, $r.error);
         return 1;
     }
     io.printf("%s\n", json.encodePretty($r.result));
     return 0;
+}
+
+/**
+ * How long `submit --wait` keeps trying to reach a master that went away (a
+ * restart) before giving up, in milliseconds.
+ */
+export def const RECONNECT_MS as int init 60000;
+
+# Follow a job to its end, printing progress to stderr as it changes. A lost
+# connection (the master restarting) is reconnected for up to RECONNECT_MS; the job
+# continues on the restarted master under the same id.
+func follow(address as string, secret as string, conn as net.Conn, jobId as string) {
+    def last as string init "";
+    while (true) {
+        def got as Polled init poll($conn, $jobId);
+        if (not $got.ok) {
+            wire.closeQuietly($conn);
+            io.eprintf("%s lost the master, reconnecting\n", $jobId);
+            $conn = reconnect($address, $secret);
+            continue;
+        }
+        def r as JobReport init $got.report;
+        if (not isOpen($r)) {
+            wire.closeQuietly($conn);
+            return $r;
+        }
+        def line as string init "{$r.status}: {$r.done}/{$r.planned} tasks, {$r.progress}";
+        if ($line != $last) {
+            io.eprintf("%s %s\n", $jobId, $line);
+            $last = $line;
+        }
+        time.sleep(time.fromMilliseconds(500));
+    }
+}
+
+# One query: the report, or ok false when the connection is gone.
+def struct Polled {
+    ok as bool,
+    report as JobReport
+};
+
+func poll(conn as net.Conn, jobId as string) {
+    def r as JobReport;
+    try {
+        $r = query($conn, $jobId);
+    } catch (e) {
+        if ($e.kind == "cancelled" or $e.kind == "client") {
+            throw $e;
+        }
+        return Polled{ok: false, report: $r};
+    }
+    return Polled{ok: true, report: $r};
+}
+
+func reconnect(address as string, secret as string) {
+    def waited as int init 0;
+    while ($waited < RECONNECT_MS) {
+        time.sleep(time.fromMilliseconds(500));
+        $waited = $waited + 500;
+        def conn as net.Conn;
+        def ok as bool init true;
+        try {
+            $conn = connect($address, $secret);
+        } catch (e) {
+            if ($e.kind == "cancelled" or $e.kind == "client") {
+                throw $e;
+            }
+            $ok = false;
+        }
+        if ($ok) {
+            return $conn;
+        }
+    }
+    fail("lost the master at " + $address + " and could not reach it again");
 }
 
 func fail(msg as string) {

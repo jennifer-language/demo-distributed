@@ -5,8 +5,8 @@ demo of it. A **master** schedules tasks from priority queues; **workers** find 
 master on the local network, take tasks for the queues they serve and return results;
 the master combines them into each job's result.
 
-> **Status: under construction.** Master (with its terminal UI), workers and job
-> submission work over the network; the demo corpus, profiling and the docs follow.
+> **Status: under construction.** Master (with its terminal UI), workers, job
+> submission and the demo corpus work; profiling and the docs follow.
 
 ## Job kinds
 
@@ -35,7 +35,7 @@ binary (networking is not available on `jennifer-tiny`).
 ./bin/distributed worker --master 10.0.0.5    # or is told where it is
 ./bin/distributed submit pi --priority 5      # add a job
 ./bin/distributed submit pi -o digits=1000 --wait     # ... and wait for its result
-./bin/distributed submit wordcount -f input=book.txt -w   # upload the text with the job
+./bin/distributed submit wordcount -f input=data/web.txt.gz -o top=20 -w   # the demo corpus
 ./bin/distributed local pi -o digits=96       # run a job in this process
 ./bin/distributed local wordcount -o input=book.txt -o top=10
 ./bin/distributed --help                      # every option of every role
@@ -58,10 +58,15 @@ it logs lines to stderr instead.
 The shared secret is taken from `--token` or the `DISTRIBUTED_TOKEN` environment
 variable.
 
+The demo corpus, `data/web.txt.gz`, is the World English Bible (public domain; see
+[data/README.md](data/README.md) for its source and how it was made).
+
 ## Development
 
 ```sh
-sh scripts/check.sh              # the full gate: version, fmt, lint, tests
+sh scripts/check.sh              # the full gate: version, fmt, lint, tests, smoke
+SKIP_SMOKE=1 sh scripts/check.sh # the same without the end-to-end run
+sh scripts/smoke.sh              # end to end: workers killed, drained, master crashed
 jennifer test src/cli_test.j     # one suite
 ```
 

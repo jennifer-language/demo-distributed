@@ -22,8 +22,10 @@
  *
  * Tasks are planned `units` bytes wide (the master measures how many make a task of
  * the target duration), extended to the end of the line; `DEFAULT_SLICE` before a
- * measurement, never more than `MAX_SLICE`. The file must not change while the job
- * runs: planning checks its size each time.
+ * measurement. A slice is cut at most `MAX_SLICE / 2` wide, so its extension to the
+ * line's end fits under `MAX_SLICE` for any line up to half of it; a slice that
+ * finds no line end within `MAX_SLICE` is an error. The file must not change while
+ * the job runs: planning checks its size each time.
  * @module wordcount
  * @author mplx <jennifer@mplx.dev>
  * @license LGPL-3.0-only
@@ -52,7 +54,8 @@ export def const WORD_PATTERN as string init '\p{L}+(?:[\x{27}\x{2019}]\p{L}+)*'
 export def const DEFAULT_SLICE as int init 65_536;
 
 /**
- * The widest slice, in bytes. A line longer than this is an error.
+ * The widest slice, in bytes, its line ending included. Slices are cut at most half
+ * as wide, so a line up to half of this always fits.
  */
 export def const MAX_SLICE as int init 1_048_576;
 
@@ -169,7 +172,7 @@ func plan(spec as json.Value, cursor as json.Value, units as int) {
         }
         def width as int init DEFAULT_SLICE;
         if ($units > 0) {
-            $width = math.min(MAX_SLICE, $units);
+            $width = math.min(MAX_SLICE // 2, $units);
         }
         def newline as bytes init encoding.encode("utf-8", "\n");
         while (len($payloads) < BATCH and $offset < $size) {
@@ -274,7 +277,7 @@ func sliceEnd(data as bytes, newline as bytes, offset as int, width as int) {
     }
     throw Error{
         kind: "value",
-        message: "wordcount: a line longer than {MAX_SLICE} bytes at byte {$offset}"
+        message: "wordcount: no line end within {MAX_SLICE} bytes of byte {$offset}"
     };
 }
 
