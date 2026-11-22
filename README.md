@@ -5,8 +5,8 @@ demo of it. A **master** schedules tasks from priority queues; **workers** find 
 master on the local network, take tasks for the queues they serve and return results;
 the master combines them into each job's result.
 
-> **Status: under construction.** Master, workers and job submission work over the
-> network; the master's terminal UI follows (it logs lines for now).
+> **Status: under construction.** Master (with its terminal UI), workers and job
+> submission work over the network; the demo corpus, profiling and the docs follow.
 
 ## Job kinds
 
@@ -47,6 +47,13 @@ CPU by default). Stop a worker with Ctrl-C: it finishes the tasks it holds, then
 leaves; a second Ctrl-C leaves at once. The master keeps its state in `var/` (or
 `--data`) and picks up where it stopped after a restart; each job's output and
 result are in `var/jobs/<id>/`.
+
+In a terminal the master shows a live screen: totals, each kind's throughput and
+overhead, the jobs with their progress, and the nodes. `tab` switches between the
+job and node lists, up/down selects; on a node `p` pauses or resumes, `d` drains,
+`l` makes it leave; on a job `x` cancels, `+`/`-` change its priority; `q` quits.
+Its log then goes to `var/master.log`. With `--headless`, or when not on a terminal,
+it logs lines to stderr instead.
 
 The shared secret is taken from `--token` or the `DISTRIBUTED_TOKEN` environment
 variable.

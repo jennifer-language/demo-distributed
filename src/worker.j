@@ -223,6 +223,11 @@ func beat(conn as net.Conn, heartbeatMs as int, lg as log.Logger) {
             if ($e.kind == "cancelled") {
                 throw $e;
             }
+            if ($mode.draining) {
+                # Nothing left to drain to: the tasks held are the master's to requeue.
+                log.info($lg, "lost the master while draining, leaving", {});
+                return 0;
+            }
             log.warn($lg, "lost the master", {"error": $e.kind + ": " + $e.message});
             return AGAIN;
         }

@@ -48,11 +48,15 @@ use maps;
 use path;
 use task;
 use time;
+use io;
+use term;
 use channel;
 use strings;
 use convert;
 
 import "log.j";
+import "screen.j";
+import "./tui.j" as tui;
 import "./kind.j" as kind;
 import "./kinds.j" as kinds;
 import "./proto.j" as proto;
@@ -113,6 +117,8 @@ export def enum Event {
     Query{jobId as string, reply as channel of proto.Msg},
     SlotLost{nodeId as string, slot as int},
     NodeLost{nodeId as string},
+    Cancel{jobId as string, reply as channel of proto.Msg},
+    Prioritize{jobId as string, priority as int, reply as channel of proto.Msg},
     Tick,
     Stop
 };
@@ -147,7 +153,14 @@ export def struct Master {
 export func main(c as config.MasterConfig) {
     def limits as state.Limits init state.defaults();
     $limits.taskMs = $c.taskMs;
+    def screenOn as bool init not $c.headless and os.isTerminal("stdout") and
+        os.isTerminal("stdin");
+    # With the screen up, log lines would scribble over it: they go to a file.
     def lg as log.Logger init log.toStderr("text", "info");
+    if ($screenOn) {
+        fs.mkdirAll($c.dataDir);
+        $lg = log.toFile("text", "info", path.join($c.dataDir, LOG_FILE));
+    }
     def m as Master init start($c, $limits);
     log.info(
         $lg,
@@ -155,7 +168,26 @@ export func main(c as config.MasterConfig) {
         {"address": $m.address, "data": $c.dataDir, "version": release.VERSION});
     os.catchSignal("int");
     os.catchSignal("term");
-    return run($m, $c, $limits, kinds.registry(), $lg);
+    if (not $screenOn) {
+        return run($m, $c, $limits, kinds.registry(), $lg, headless());
+    }
+    def terminal as term.State init screen.begin();
+    def info as tui.Info init tui.Info{
+        address: $m.address,
+        dataDir: $c.dataDir,
+        startedMs: now(),
+        nowMs: now()
+    };
+    def code as int init run(
+        $m,
+        $c,
+        $limits,
+        kinds.registry(),
+        $lg,
+        display(screen.startInput(), $info));
+    screen.end($terminal);
+    io.printf("%s master stopped; its log is %s\n", release.NAME, path.join($c.dataDir, LOG_FILE));
+    return $code;
 }
 
 /**
@@ -228,6 +260,7 @@ export func command(m as Master, nodeId as string, action as string) {
  * @param limits {state.Limits} the scheduler's tunables
  * @param kindsByName {map of string to kind.Kind} the kinds to run
  * @param lg {log.Logger} where to log
+ * @param shown {Display} the terminal UI, or `headless()`
  * @return {int} the exit status: 0 after a clean stop, 1 when the store fails
  */
 export func run( # lint-disable: L201
@@ -235,7 +268,8 @@ export func run( # lint-disable: L201
     c as config.MasterConfig,
     limits as state.Limits,
     kindsByName as map of string to kind.Kind,
-    lg as log.Logger) {
+    lg as log.Logger,
+    shown as Display) {
     # The loop is one dispatch over the events; split up, its flow would be harder to
     # follow, so the statement-count check (L201) is silenced on the signature.
     def b as store.Backend init store.flat($c.dataDir);
@@ -315,7 +349,15 @@ export func run( # lint-disable: L201
             when Submit(x) {
                 $s = onSubmit($s, $b, $x.kind, $x.priority, $x.spec, $x.files, $x.reply, $lg, $t);
             }
-            when Query(q) { answer($q.reply, report($s, $q.jobId)); }
+            when Query(q) {
+                if (maps.has($s.jobs, $q.jobId)) {
+                    answer($q.reply, report($s.jobs[$q.jobId], $s.kinds[$s.jobs[$q.jobId].kind]));
+                } else {
+                    answer(
+                        $q.reply,
+                        proto.Msg.Problem{errorKind: "state", message: "unknown job " + $q.jobId});
+                }
+            }
             when SlotLost(x) {
                 if (maps.has($s.nodes, $x.nodeId)) {
                     $s = state.slotLost($s, $x.nodeId, $x.slot, $t);
@@ -325,6 +367,25 @@ export func run( # lint-disable: L201
                 if (isLive($s, $x.nodeId)) {
                     $s = state.control($s, $x.nodeId, "leave", $t);
                     log.info($lg, "node left", {"node": $x.nodeId});
+                }
+            }
+            when Cancel(x) {
+                def problem as string init cancelError($s, $x.jobId);
+                if ($problem != "") {
+                    answer($x.reply, proto.Msg.Problem{errorKind: "state", message: $problem});
+                } else {
+                    $s = state.cancel($s, $x.jobId, $t);
+                    answer($x.reply, proto.Msg.Ack{accepted: true});
+                }
+            }
+            when Prioritize(x) {
+                def problem as string init priorityError($s, $x.jobId, $x.priority);
+                if ($problem != "") {
+                    answer($x.reply, proto.Msg.Problem{errorKind: "state", message: $problem});
+                } else {
+                    $s = state.setPriority($s, $x.jobId, $x.priority);
+                    answer($x.reply, proto.Msg.Ack{accepted: true});
+                    log.info($lg, "job priority", {"job": $x.jobId, "priority": "{$x.priority}"});
                 }
             }
             when Tick {
@@ -349,6 +410,22 @@ export func run( # lint-disable: L201
                 $running = false;
             }
         }
+        # Progress lines call into the kinds; they are made here, from the parts they
+        # need, so the state itself is never handed to a function that calls kinds
+        # (such a parameter is copied on every call).
+        def notes as map of string to string;
+        if ($shown.on and $t - $shown.lastMs >= FRAME_MS) {
+            for (def id in tui.visibleJobs($s, $shown.ui, $shown.prev.rows)) {
+                $notes[$id] = kind.progress($s.kinds[$s.jobs[$id].kind], $s.jobs[$id].acc);
+            }
+        }
+        if ($shown.on) {
+            $shown = refresh($shown, $s, $notes, $m.inbox, $t);
+            if ($shown.quit) {
+                log.info($lg, "quit from the terminal", {});
+                $running = false;
+            }
+        }
         if (store.due($p, $t) or (not $running and $p.dirty)) {
             $s = store.flush($b, $s);
             def saved as Saved init saveSnapshot($b, $s, $t);
@@ -366,7 +443,182 @@ export func run( # lint-disable: L201
     return $code;
 }
 
+# --- the terminal UI ------------------------------------------------------------
+
+/**
+ * The master log's file name in the data directory, used while the screen is up.
+ */
+export def const LOG_FILE as string init "master.log";
+
+/**
+ * How often the screen is repainted, in milliseconds.
+ */
+export def const FRAME_MS as int init 250;
+
+/**
+ * The terminal UI as the actor runs it: the key reader, the UI state, the last frame
+ * painted, and the answers still due to actions taken from the keyboard.
+ * @field on {bool} whether there is a screen at all
+ * @field input {screen.Input} the key reader
+ * @field ui {tui.Ui} the UI state
+ * @field prev {screen.Buffer} the last frame painted
+ * @field painted {bool} whether `prev` is on the screen
+ * @field lastMs {int} when it was painted
+ * @field replies {list of channel of proto.Msg} answers due to keyboard actions
+ * @field info {tui.Info} what the header shows
+ * @field quit {bool} the operator asked to quit
+ */
+export def struct Display {
+    on as bool,
+    input as screen.Input,
+    ui as tui.Ui,
+    prev as screen.Buffer,
+    painted as bool,
+    lastMs as int,
+    replies as list of channel of proto.Msg,
+    info as tui.Info,
+    quit as bool
+};
+
+/**
+ * No screen: the master logs lines instead.
+ * @return {Display} the display, off
+ */
+export func headless() {
+    def input as screen.Input;
+    return Display{
+        on: false,
+        input: $input,
+        ui: tui.initial(),
+        prev: screen.newScreen(1, 1),
+        painted: false,
+        lastMs: 0,
+        replies: [],
+        info: tui.Info{address: "", dataDir: "", startedMs: 0, nowMs: 0},
+        quit: false
+    };
+}
+
+func display(input as screen.Input, info as tui.Info) {
+    def d as Display init headless();
+    $d.on = true;
+    $d.input = $input;
+    $d.info = $info;
+    return $d;
+}
+
+# One turn of the UI: take in answers to earlier actions, apply the keys pressed,
+# and repaint when a frame is due.
+func refresh(
+    d as Display,
+    s as state.State,
+    notes as map of string to string,
+    inbox as channel of Event,
+    t as int) {
+    $d = collectReplies($d);
+    while (screen.hasKey($d.input)) {
+        def step as tui.Step init tui.onKey($d.ui, screen.pollKey($d.input), $s);
+        $d.ui = $step.ui;
+        $d = perform($d, $step.action, $inbox);
+    }
+    if ($t - $d.lastMs < FRAME_MS) {
+        return $d;
+    }
+    $d.lastMs = $t;
+    $d.info.nowMs = $t;
+    def rows as int init 24;
+    def cols as int init 80;
+    try {
+        def size as term.Size init screen.size();
+        $rows = $size.rows;
+        $cols = $size.cols;
+    } catch (e) {
+        if ($e.kind == "cancelled") {
+            throw $e;
+        }
+    }
+    def frame as screen.Buffer init tui.draw($s, $d.ui, $d.info, $notes, $rows, $cols);
+    if ($d.painted and $d.prev.rows == $rows and $d.prev.cols == $cols) {
+        io.printf("%s", screen.diff($d.prev, $frame));
+    } else {
+        io.printf("%s%s", screen.clear(), screen.render($frame));
+    }
+    $d.prev = $frame;
+    $d.painted = true;
+    return $d;
+}
+
+# Carry out a keyboard action: as an event to the actor's own inbox, like any
+# client's, its answer collected on a later turn.
+func perform(d as Display, a as tui.Action, inbox as channel of Event) {
+    if ($a.verb == "") {
+        return $d;
+    }
+    if ($a.verb == "quit") {
+        $d.quit = true;
+        return $d;
+    }
+    def reply as channel of proto.Msg init channel.make(1);
+    match ($a.verb) {
+        when "cancel" { channel.send($inbox, Event.Cancel{jobId: $a.target, reply: $reply}); }
+        when "priority" {
+            channel.send(
+                $inbox,
+                Event.Prioritize{jobId: $a.target, priority: $a.value, reply: $reply});
+        }
+        else {
+            def ev as Event init Event.Command{
+                nodeId: $a.target,
+                action: $a.verb,
+                fromWorker: false,
+                reply: $reply
+            };
+            channel.send($inbox, $ev);
+        }
+    }
+    $d.replies[] = $reply;
+    $d.ui.message = $a.target + ": " + $a.verb + "...";
+    return $d;
+}
+
+func collectReplies(d as Display) {
+    def waiting as list of channel of proto.Msg;
+    for (def r in $d.replies) {
+        if (channel.len($r) == 0) {
+            $waiting[] = $r;
+        } else {
+            def m as proto.Msg init channel.recv($r);
+            match ($m) {
+                when Problem(p) { $d.ui.message = $p.message; }
+                else { $d.ui.message = "done"; }
+            }
+        }
+    }
+    $d.replies = $waiting;
+    return $d;
+}
+
 # --- the actor's helpers --------------------------------------------------------
+
+# Why a job cannot be cancelled, or "".
+func cancelError(s as state.State, jobId as string) {
+    if (not maps.has($s.jobs, $jobId)) {
+        return "unknown job " + $jobId;
+    }
+    if (not state.isOpen($s.jobs[$jobId])) {
+        return "job " + $jobId + " has ended";
+    }
+    return "";
+}
+
+# Why a job's priority cannot be set, or "".
+func priorityError(s as state.State, jobId as string, priority as int) {
+    def problem as string init cancelError($s, $jobId);
+    if ($problem == "" and ($priority < state.MIN_PRIORITY or $priority > state.MAX_PRIORITY)) {
+        $problem = "priority {$priority} is out of range";
+    }
+    return $problem;
+}
 
 # What a save produced: the threaded backend, and why it failed ("" when it did not).
 def struct Saved {
@@ -539,7 +791,7 @@ func onSubmit(
     def id as string init state.nextJobId($s);
     def problem as string init submitProblem($s, $kindName, $priority, $spec, $files);
     if ($problem == "") {
-        $problem = beginError($s, $kindName, withFiles($b, $id, $spec, $files));
+        $problem = beginError($s.kinds[$kindName], withFiles($b, $id, $spec, $files));
     }
     if ($problem != "") {
         answer($reply, proto.Msg.Problem{errorKind: "value", message: $problem});
@@ -586,19 +838,16 @@ export func statusName(st as state.JobStatus) {
     }
 }
 
-func report(s as state.State, jobId as string) {
-    if (not maps.has($s.jobs, $jobId)) {
-        return proto.Msg.Problem{errorKind: "state", message: "unknown job " + $jobId};
-    }
-    def j as state.Job init $s.jobs[$jobId];
-    def note as string init kind.progress($s.kinds[$j.kind], $j.acc);
+# A job's Report. Takes the job and its kind, not the state: a function that calls
+# into a kind copies any compound parameter it gets.
+func report(j as state.Job, k as kind.Kind) {
     return proto.Msg.Report{
-        jobId: $jobId,
+        jobId: $j.id,
         kind: $j.kind,
         status: statusName($j.status),
         planned: $j.planned,
         done: $j.done,
-        progress: $note,
+        progress: kind.progress($k, $j.acc),
         error: $j.error,
         result: $j.result
     };
@@ -651,10 +900,10 @@ func submitProblem(
 
 # What the kind's begin says about a spec, or "" when it accepts it: the check
 # before `state.submit`, so the submit itself runs outside any `try`.
-func beginError(s as state.State, kindName as string, spec as json.Value) {
+func beginError(k as kind.Kind, spec as json.Value) {
     def problem as string init "";
     try {
-        kind.begin($s.kinds[$kindName], $spec);
+        kind.begin($k, $spec);
     } catch (e) {
         if ($e.kind == "cancelled") {
             throw $e;

@@ -48,7 +48,7 @@ func masterConfig(dir as string, token as string) {
 
 func runMaster(m as Master, c as config.MasterConfig) {
     return spawn {
-        return run($m, $c, fastLimits(), kinds.registry(), quiet());
+        return run($m, $c, fastLimits(), kinds.registry(), quiet(), headless());
     };
 }
 
@@ -296,4 +296,66 @@ func testDrainFromTheMaster() {
     testing.assertEqual(proto.name(command($m, "n1", "resume")), "Problem");
     testing.assertEqual(proto.name(command($m, "n9", "pause")), "Problem");
     testing.assertEqual(finish($m, $mt), 0);
+}
+
+# --- keyboard actions -----------------------------------------------------------
+
+func askMaster(m as Master, verb as string, jobId as string, priority as int) {
+    def reply as channel of proto.Msg init channel.make(1);
+    if ($verb == "cancel") {
+        channel.send($m.inbox, Event.Cancel{jobId: $jobId, reply: $reply});
+    } else {
+        channel.send($m.inbox, Event.Prioritize{jobId: $jobId, priority: $priority, reply: $reply});
+    }
+    return channel.recvTimeout($reply, WAIT_MS);
+}
+
+func testCancelAndPriorityThroughTheActor() {
+    def dir as string init fs.makeTempDir("", "master-test-");
+    defer fs.removeAll($dir);
+    def c as config.MasterConfig init masterConfig($dir, "");
+    def m as Master init start($c, fastLimits());
+    def mt as task of int init runMaster($m, $c);
+    def id as string init submitTo($m.address, "pi", json.map());
+    testing.assertEqual(askMaster($m, "priority", $id, 7), proto.Msg.Ack{accepted: true});
+    testing.assertEqual(proto.name(askMaster($m, "priority", $id, 101)), "Problem");
+    testing.assertEqual(askMaster($m, "cancel", $id, 0), proto.Msg.Ack{accepted: true});
+    testing.assertEqual(queryAt($m.address, $id).status, "Cancelled");
+    testing.assertEqual(proto.name(askMaster($m, "cancel", $id, 0)), "Problem");
+    testing.assertEqual(proto.name(askMaster($m, "cancel", "j9", 0)), "Problem");
+    testing.assertEqual(finish($m, $mt), 0);
+}
+
+func testKeyboardActionsBecomeEvents() {
+    def inbox as channel of Event init channel.make(4);
+    def d as Display init perform(
+        headless(),
+        tui.Action{verb: "cancel", target: "j2", value: 0},
+        $inbox);
+    $d = perform($d, tui.Action{verb: "drain", target: "n1", value: 0}, $inbox);
+    $d = perform($d, tui.Action{verb: "quit", target: "", value: 0}, $inbox);
+    testing.assertTrue($d.quit);
+    testing.assertEqual(len($d.replies), 2);
+    testing.assertEqual($d.ui.message, "n1: drain...");
+    def first as Event init channel.recv($inbox);
+    match ($first) {
+        when Cancel(x) {
+            testing.assertEqual($x.jobId, "j2");
+            channel.send(
+                $x.reply,
+                proto.Msg.Problem{errorKind: "state", message: "job j2 has ended"});
+        }
+        else { testing.assertTrue(false); }
+    }
+    def second as Event init channel.recv($inbox);
+    match ($second) {
+        when Command(x) {
+            testing.assertEqual($x.action, "drain");
+            testing.assertFalse($x.fromWorker);
+        }
+        else { testing.assertTrue(false); }
+    }
+    $d = collectReplies($d);
+    testing.assertEqual($d.ui.message, "job j2 has ended");
+    testing.assertEqual(len($d.replies), 1);
 }
