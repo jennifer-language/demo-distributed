@@ -365,8 +365,9 @@ func testCompleteMergesAndFinishes() {
     testing.assertEqual(json.asInt($j.result), 120);
     testing.assertEqual($j.outbox, "0;1;");
     testing.assertTrue(isIdle($s));
-    $s = clearOutbox($s, "j1");
+    $s = markWritten($s, "j1", 4);
     testing.assertEqual(outbox($s, "j1"), "");
+    testing.assertEqual(job($s, "j1").outputBytes, 4);
 }
 
 func testRunMatchesTheLocalRunner() {
@@ -675,4 +676,106 @@ func testMergeErrorFailsTheJob() {
         job($s, "j1").error,
         "merge of task j1.0 failed: value: poisoned result");
     testing.assertEqual(node($s, "n1").leased, 0);
+}
+
+# --- snapshots ------------------------------------------------------------------
+
+# A snapshot as it travels: encoded to text and decoded again.
+func throughText(s as State) {
+    return json.decode(json.encode(snapshot($s)));
+}
+
+def const HEAD as string init '{"format": 1, "nextJob": 0, "nextNode": 0, "retries": 0, ';
+
+func restoreText(text as string) {
+    restore(defaults(), fresh().kinds, json.decode($text), 0);
+}
+
+func midRun() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 2, 0);
+    $s = submit($s, "sum", 2, spec(200), 0);
+    $s = submit($s, "sum", 0, spec(10), 0);
+    $s = submit($s, "forever", 0, json.map(), 0);
+    $s = leaseNext($s, "n1", 10);
+    $s = complete($s, "j1.0", "n1", resultOf($s, "j1.0"), 10, 100, 120);
+    $s = leaseNext($s, "n1", 130);
+    $s = leaseNext($s, "n1", 130);
+    $s = cancel($s, "j3", 140);
+    $s = refill($s, 150);
+    return $s;
+}
+
+func testSnapshotRoundTrip() {
+    def before as State init midRun();
+    def after as State init restore(defaults(), fresh().kinds, throughText($before), 1000);
+    testing.assertEqual($after.jobOrder, $before.jobOrder);
+    testing.assertEqual($after.nextJob, 3);
+    testing.assertEqual($after.nextNode, 1);
+    testing.assertEqual($after.stats["sum"].tasks, 1);
+    testing.assertEqual($after.stats["sum"].unitsPerMs, $before.stats["sum"].unitsPerMs);
+    def j as Job init job($after, "j1");
+    testing.assertEqual($j.status, JobStatus.Running);
+    testing.assertEqual($j.done, 1);
+    testing.assertEqual($j.planned, job($before, "j1").planned);
+    testing.assertEqual(json.encode($j.acc), json.encode(job($before, "j1").acc));
+    testing.assertEqual(json.encode($j.cursor), json.encode(job($before, "j1").cursor));
+    testing.assertEqual(job($after, "j3").status, JobStatus.Cancelled);
+}
+
+func testRestoreRequeuesLeasesAndForgetsNodes() {
+    def before as State init midRun();
+    testing.assertEqual(job($before, "j1").leased, 2);
+    def after as State init restore(defaults(), fresh().kinds, throughText($before), 1000);
+    testing.assertEqual(job($after, "j1").leased, 0);
+    testing.assertEqual(job($after, "j1").queued, job($before, "j1").queued + 2);
+    testing.assertEqual(openTask($after, "j1.1").status, TaskStatus.Queued);
+    testing.assertEqual(openTask($after, "j1.1").attempts, 1);
+    testing.assertEqual(node($after, "n1").status, NodeStatus.Gone);
+    testing.assertEqual(node($after, "n1").leased, 0);
+    testing.assertEqual(len($after.tasks), len($before.tasks));
+    # The queue holds exactly the open tasks, in serving order.
+    testing.assertEqual(queue.size($after.queues["sum"]), len($after.tasks));
+}
+
+func testRestoredRunEndsWithTheSameResult() {
+    def after as State init restore(defaults(), fresh().kinds, throughText(midRun()), 1000);
+    $after = register($after, "w2", refs(), 2, 1000);
+    testing.assertEqual(node($after, "n2").status, NodeStatus.Active);
+    $after = runToEnd($after, "n2", 1001);
+    testing.assertEqual(json.asInt(job($after, "j1").result), 20100);
+    testing.assertEqual(json.asInt(job($after, "j2").result), 55);
+}
+
+func testRestoreFailsOpenJobsOfAMissingKind() {
+    def kindsNow as map of string to kind.Kind init kind.registry([sumKind()]);
+    def after as State init restore(defaults(), $kindsNow, throughText(midRun()), 1000);
+    testing.assertEqual(job($after, "j1").status, JobStatus.Running);
+    # j3 (forever) was cancelled before: it stays cancelled, not failed.
+    testing.assertEqual(job($after, "j3").status, JobStatus.Cancelled);
+    def s as State init fresh();
+    $s = submit($s, "forever", 0, json.map(), 0);
+    $after = restore(defaults(), $kindsNow, throughText($s), 1000);
+    testing.assertEqual(job($after, "j1").status, JobStatus.Failed);
+    testing.assertEqual(job($after, "j1").error, "kind forever is not in this build");
+    testing.assertEqual(len($after.tasks), 0);
+}
+
+func testRestoreRejectsMalformedSnapshots() {
+    testing.assertThrowsArgs("restoreText", ['{}'], "state");
+    testing.assertThrowsArgs("restoreText", ['{"format": 2}'], "state");
+    testing.assertThrowsArgs(
+        "restoreText",
+        [HEAD + '"jobs": {}, "tasks": [], "nodes": [], "stats": {}}'],
+        "state");
+    testing.assertThrowsArgs(
+        "restoreText",
+        [HEAD + '"jobs": [{"id": "j1"}], "tasks": [], "nodes": [], "stats": {}}'],
+        "state");
+}
+
+func testEmptySnapshotRestoresAnEmptyState() {
+    def after as State init restore(defaults(), fresh().kinds, throughText(fresh()), 0);
+    testing.assertTrue(isIdle($after));
+    testing.assertEqual(nextJobId($after), "j1");
 }

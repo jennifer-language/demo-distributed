@@ -46,6 +46,8 @@ use crypto;
 use strings;
 use encoding;
 
+import "./field.j" as field;
+
 /**
  * Bytes in a frame header.
  */
@@ -180,87 +182,87 @@ export func fromJson(doc as json.Value) {
     match ($name) {
         when "Challenge" {
             return Msg.Challenge{
-                protocol: intField($v, $name, "protocol"),
-                nonce: strField($v, $name, "nonce")
+                protocol: intField($doc, $name, "protocol"),
+                nonce: strField($doc, $name, "nonce")
             };
         }
         when "Hello" {
             return Msg.Hello{
-                protocol: intField($v, $name, "protocol"),
-                node: strField($v, $name, "node"),
-                kinds: strListField($v, $name, "kinds"),
-                slots: intField($v, $name, "slots"),
-                proof: strField($v, $name, "proof")
+                protocol: intField($doc, $name, "protocol"),
+                node: strField($doc, $name, "node"),
+                kinds: strListField($doc, $name, "kinds"),
+                slots: intField($doc, $name, "slots"),
+                proof: strField($doc, $name, "proof")
             };
         }
         when "Attach" {
             return Msg.Attach{
-                protocol: intField($v, $name, "protocol"),
-                nodeId: strField($v, $name, "nodeId"),
-                slot: intField($v, $name, "slot"),
-                proof: strField($v, $name, "proof")
+                protocol: intField($doc, $name, "protocol"),
+                nodeId: strField($doc, $name, "nodeId"),
+                slot: intField($doc, $name, "slot"),
+                proof: strField($doc, $name, "proof")
             };
         }
         when "Client" {
             return Msg.Client{
-                protocol: intField($v, $name, "protocol"),
-                proof: strField($v, $name, "proof")
+                protocol: intField($doc, $name, "protocol"),
+                proof: strField($doc, $name, "proof")
             };
         }
         when "Welcome" {
             return Msg.Welcome{
-                nodeId: strField($v, $name, "nodeId"),
-                queues: strListField($v, $name, "queues"),
-                heartbeatMs: intField($v, $name, "heartbeatMs")
+                nodeId: strField($doc, $name, "nodeId"),
+                queues: strListField($doc, $name, "queues"),
+                heartbeatMs: intField($doc, $name, "heartbeatMs")
             };
         }
-        when "Refused" { return Msg.Refused{reason: strField($v, $name, "reason")}; }
+        when "Refused" { return Msg.Refused{reason: strField($doc, $name, "reason")}; }
         when "Control" {
-            def action as string init strField($v, $name, "action");
+            def action as string init strField($doc, $name, "action");
             if (not isAction($action)) {
                 fail("Control: unknown action \"" + $action + "\"");
             }
             return Msg.Control{action: $action};
         }
-        when "Lease" { return Msg.Lease{queues: strListField($v, $name, "queues")}; }
+        when "Lease" { return Msg.Lease{queues: strListField($doc, $name, "queues")}; }
         when "Task" {
             return Msg.Task{
-                taskId: strField($v, $name, "taskId"),
-                jobId: strField($v, $name, "jobId"),
-                kind: strField($v, $name, "kind"),
-                index: intField($v, $name, "index"),
-                payload: valueField($v, $name, "payload")
+                taskId: strField($doc, $name, "taskId"),
+                jobId: strField($doc, $name, "jobId"),
+                kind: strField($doc, $name, "kind"),
+                index: intField($doc, $name, "index"),
+                payload: valueField($doc, $name, "payload")
             };
         }
-        when "Idle" { return Msg.Idle{retryMs: intField($v, $name, "retryMs")}; }
+        when "Idle" { return Msg.Idle{retryMs: intField($doc, $name, "retryMs")}; }
         when "Result" {
             return Msg.Result{
-                taskId: strField($v, $name, "taskId"),
-                result: valueField($v, $name, "result"),
-                units: intField($v, $name, "units"),
-                computeMs: intField($v, $name, "computeMs")
+                taskId: strField($doc, $name, "taskId"),
+                result: valueField($doc, $name, "result"),
+                units: intField($doc, $name, "units"),
+                computeMs: intField($doc, $name, "computeMs")
             };
         }
         when "Failed" {
             return Msg.Failed{
-                taskId: strField($v, $name, "taskId"),
-                errorKind: strField($v, $name, "errorKind"),
-                message: strField($v, $name, "message")
+                taskId: strField($doc, $name, "taskId"),
+                errorKind: strField($doc, $name, "errorKind"),
+                message: strField($doc, $name, "message")
             };
         }
-        when "Ack" { return Msg.Ack{accepted: boolField($v, $name, "accepted")}; }
+        when "Ack" { return Msg.Ack{accepted: boolField($doc, $name, "accepted")}; }
         when "Submit" {
             return Msg.Submit{
-                kind: strField($v, $name, "kind"),
-                priority: intField($v, $name, "priority"),
-                spec: valueField($v, $name, "spec")
+                kind: strField($doc, $name, "kind"),
+                priority: intField($doc, $name, "priority"),
+                spec: valueField($doc, $name, "spec")
             };
         }
-        when "Accepted" { return Msg.Accepted{jobId: strField($v, $name, "jobId")}; }
+        when "Accepted" { return Msg.Accepted{jobId: strField($doc, $name, "jobId")}; }
         when "Problem" {
             return Msg.Problem{
-                errorKind: strField($v, $name, "errorKind"),
-                message: strField($v, $name, "message")
+                errorKind: strField($doc, $name, "errorKind"),
+                message: strField($doc, $name, "message")
             };
         }
     }
@@ -348,48 +350,22 @@ func num(n as int) {
     return "{$n}";
 }
 
-func need(v as json.Value, msg as string, field as string, want as string) {
-    def got as string init json.typeOf($v, "/" + $field);
-    if ($got == "missing") {
-        fail($msg + ": missing field \"" + $field + "\"");
-    }
-    if ($got != $want) {
-        fail($msg + ": field \"" + $field + "\" is " + $got + ", expected " + $want);
-    }
+func strField(doc as json.Value, msg as string, name as string) {
+    return field.getString($doc, "/" + $msg + "/" + $name, "proto");
 }
 
-func strField(v as json.Value, msg as string, field as string) {
-    need($v, $msg, $field, "string");
-    return json.asString($v, "/" + $field);
+func intField(doc as json.Value, msg as string, name as string) {
+    return field.getInt($doc, "/" + $msg + "/" + $name, "proto");
 }
 
-func intField(v as json.Value, msg as string, field as string) {
-    need($v, $msg, $field, "int");
-    return json.asInt($v, "/" + $field);
+func boolField(doc as json.Value, msg as string, name as string) {
+    return field.getBool($doc, "/" + $msg + "/" + $name, "proto");
 }
 
-func boolField(v as json.Value, msg as string, field as string) {
-    need($v, $msg, $field, "bool");
-    return json.asBool($v, "/" + $field);
+func strListField(doc as json.Value, msg as string, name as string) {
+    return field.getStrings($doc, "/" + $msg + "/" + $name, "proto");
 }
 
-func strListField(v as json.Value, msg as string, field as string) {
-    need($v, $msg, $field, "list");
-    def out as list of string;
-    try {
-        $out = json.asStrings($v, "/" + $field);
-    } catch (e) {
-        if ($e.kind == "limit") {
-            throw $e;
-        }
-        fail($msg + ": field \"" + $field + "\" must be a list of strings");
-    }
-    return $out;
-}
-
-func valueField(v as json.Value, msg as string, field as string) {
-    if (not json.has($v, "/" + $field)) {
-        fail($msg + ": missing field \"" + $field + "\"");
-    }
-    return json.get($v, "/" + $field);
+func valueField(doc as json.Value, msg as string, name as string) {
+    return field.getValue($doc, "/" + $msg + "/" + $name, "proto");
 }

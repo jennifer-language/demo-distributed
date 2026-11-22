@@ -62,6 +62,7 @@ use convert;
 
 import "./kind.j" as kind;
 import "./queue.j" as queue;
+import "./field.j" as field;
 
 /**
  * The lowest job priority.
@@ -143,6 +144,7 @@ export def struct Limits {
  * @field done {int} tasks merged
  * @field acc {json.Value} the kind's accumulator
  * @field outbox {string} output text not yet written to the job's output file
+ * @field outputBytes {int} bytes of output already written to the job's output file
  * @field result {json.Value} the final result, once finished
  * @field error {string} why it failed, "" otherwise
  * @field submittedMs {int} when it was submitted
@@ -164,6 +166,7 @@ export def struct Job {
     done as int,
     acc as json.Value,
     outbox as string,
+    outputBytes as int,
     result as json.Value,
     error as string,
     submittedMs as int,
@@ -639,6 +642,7 @@ export func submit(
         done: 0,
         acc: $b.acc,
         outbox: "",
+        outputBytes: 0,
         result: nullValue(),
         error: "",
         submittedMs: $now,
@@ -710,14 +714,18 @@ export func setPriority(s as State, jobId as string, priority as int) {
 }
 
 /**
- * Forget a job's pending output once it has been written out.
+ * Record that a job's pending output (`outbox`) was written to its output file:
+ * the outbox empties and `outputBytes` grows. A snapshot taken after this call
+ * matches the file, which is what recovery relies on.
  * @param s {State} the state
  * @param jobId {string} the job
+ * @param written {int} the bytes written
  * @return {State} the updated state
  */
-export func clearOutbox(s as State, jobId as string) {
+export func markWritten(s as State, jobId as string, written as int) {
     job($s, $jobId);
     $s.jobs[$jobId].outbox = "";
+    $s.jobs[$jobId].outputBytes = $s.jobs[$jobId].outputBytes + $written;
     return $s;
 }
 
@@ -993,6 +1001,222 @@ export func expire(s as State, now as int) {
         }
     }
     return $s;
+}
+
+# --- snapshots ------------------------------------------------------------------
+
+/**
+ * The snapshot layout `snapshot` writes and `restore` reads.
+ */
+export def const SNAPSHOT_FORMAT as int init 1;
+
+/**
+ * Everything worth keeping across a restart, as one JSON document: counters, jobs
+ * (with accumulators and cursors), open tasks, nodes and measurements. The limits
+ * and kinds are not in it; they come from the configuration and the build that
+ * restores it.
+ * @param s {State} the state
+ * @return {json.Value} the snapshot
+ */
+export func snapshot(s as State) {
+    def jobs as list of Job;
+    for (def id in $s.jobOrder) {
+        $jobs[] = $s.jobs[$id];
+    }
+    def nodes as list of Node;
+    for (def id in $s.nodeOrder) {
+        $nodes[] = $s.nodes[$id];
+    }
+    def doc as json.Value init json.map({
+        "format": SNAPSHOT_FORMAT,
+        "nextJob": $s.nextJob,
+        "nextNode": $s.nextNode,
+        "retries": $s.retries
+    });
+    $doc = json.set($doc, "/jobs", json.list($jobs));
+    $doc = json.set($doc, "/tasks", json.list(maps.values($s.tasks)));
+    $doc = json.set($doc, "/nodes", json.list($nodes));
+    $doc = json.set($doc, "/stats", json.map($s.stats));
+    return $doc;
+}
+
+/**
+ * Rebuild a state from a snapshot after a restart. Open tasks go back to their
+ * queues (a lease held before the restart counts as an attempt); nodes are kept
+ * for the record but gone, and workers register again; open jobs of a kind this
+ * build does not have fail.
+ * @param limits {Limits} the tunables
+ * @param kinds {map of string to kind.Kind} the kinds of this build
+ * @param doc {json.Value} the snapshot
+ * @param now {int} the time, ms
+ * @return {State} the state
+ * @throws {Error} kind "state" for a malformed snapshot or another format
+ */
+export func restore(
+    limits as Limits,
+    kinds as map of string to kind.Kind,
+    doc as json.Value,
+    now as int) {
+    def format as int init field.getInt($doc, "/format", "state");
+    if ($format != SNAPSHOT_FORMAT) {
+        fail("snapshot format {$format}, this build reads {SNAPSHOT_FORMAT}");
+    }
+    def s as State init create($limits, $kinds);
+    $s.nextJob = field.getInt($doc, "/nextJob", "state");
+    $s.nextNode = field.getInt($doc, "/nextNode", "state");
+    $s.retries = field.getInt($doc, "/retries", "state");
+    for (def i in 0..field.getLength($doc, "/jobs", "list", "state")) {
+        def j as Job init readJob($doc, "/jobs/{$i}");
+        $j.queued = 0;
+        $j.leased = 0;
+        if (isOpen($j) and not maps.has($kinds, $j.kind)) {
+            $j.status = JobStatus.Failed;
+            $j.error = "kind " + $j.kind + " is not in this build";
+            $j.finishedMs = $now;
+        }
+        $s.jobs[$j.id] = $j;
+        $s.jobOrder[] = $j.id;
+    }
+    for (def i in 0..field.getLength($doc, "/nodes", "list", "state")) {
+        def n as Node init readNode($doc, "/nodes/{$i}");
+        $n.status = NodeStatus.Gone;
+        $n.leased = 0;
+        $s.nodes[$n.id] = $n;
+        $s.nodeOrder[] = $n.id;
+    }
+    for (def name in json.keys($doc, "/stats")) {
+        if (maps.has($kinds, $name)) {
+            $s.stats[$name] = readStats($doc, "/stats/" + kind.pointerToken($name));
+        }
+    }
+    for (def i in 0..field.getLength($doc, "/tasks", "list", "state")) {
+        def t as Task init readTask($doc, "/tasks/{$i}");
+        if (maps.has($s.jobs, $t.jobId) and isOpen($s.jobs[$t.jobId])) {
+            $t.status = TaskStatus.Queued;
+            $t.nodeId = "";
+            $t.slot = 0;
+            $t.leasedMs = 0;
+            $t.deadlineMs = 0;
+            $s.tasks[$t.id] = $t;
+            $s.jobs[$t.jobId].queued = $s.jobs[$t.jobId].queued + 1;
+            def kindName as string init $s.jobs[$t.jobId].kind;
+            $s.queues[$kindName] = queue.push($s.queues[$kindName], entryFor($s, $t));
+        }
+    }
+    return $s;
+}
+
+func readJob(doc as json.Value, p as string) {
+    return Job{
+        id: field.getString($doc, $p + "/id", "state"),
+        seq: field.getInt($doc, $p + "/seq", "state"),
+        kind: field.getString($doc, $p + "/kind", "state"),
+        priority: field.getInt($doc, $p + "/priority", "state"),
+        spec: field.getValue($doc, $p + "/spec", "state"),
+        status: jobStatusOf(field.getString($doc, $p + "/status", "state")),
+        cursor: field.getValue($doc, $p + "/cursor", "state"),
+        planDone: field.getBool($doc, $p + "/planDone", "state"),
+        planned: field.getInt($doc, $p + "/planned", "state"),
+        queued: field.getInt($doc, $p + "/queued", "state"),
+        leased: field.getInt($doc, $p + "/leased", "state"),
+        done: field.getInt($doc, $p + "/done", "state"),
+        acc: field.getValue($doc, $p + "/acc", "state"),
+        outbox: field.getString($doc, $p + "/outbox", "state"),
+        outputBytes: field.getInt($doc, $p + "/outputBytes", "state"),
+        result: field.getValue($doc, $p + "/result", "state"),
+        error: field.getString($doc, $p + "/error", "state"),
+        submittedMs: field.getInt($doc, $p + "/submittedMs", "state"),
+        startedMs: field.getInt($doc, $p + "/startedMs", "state"),
+        finishedMs: field.getInt($doc, $p + "/finishedMs", "state")
+    };
+}
+
+func readTask(doc as json.Value, p as string) {
+    return Task{
+        id: field.getString($doc, $p + "/id", "state"),
+        jobId: field.getString($doc, $p + "/jobId", "state"),
+        index: field.getInt($doc, $p + "/index", "state"),
+        payload: field.getValue($doc, $p + "/payload", "state"),
+        status: taskStatusOf(field.getString($doc, $p + "/status", "state")),
+        attempts: field.getInt($doc, $p + "/attempts", "state"),
+        nodeId: field.getString($doc, $p + "/nodeId", "state"),
+        slot: field.getInt($doc, $p + "/slot", "state"),
+        leasedMs: field.getInt($doc, $p + "/leasedMs", "state"),
+        deadlineMs: field.getInt($doc, $p + "/deadlineMs", "state"),
+        enqueuedMs: field.getInt($doc, $p + "/enqueuedMs", "state")
+    };
+}
+
+func readNode(doc as json.Value, p as string) {
+    return Node{
+        id: field.getString($doc, $p + "/id", "state"),
+        name: field.getString($doc, $p + "/name", "state"),
+        queues: field.getStrings($doc, $p + "/queues", "state"),
+        slots: field.getInt($doc, $p + "/slots", "state"),
+        status: nodeStatusOf(field.getString($doc, $p + "/status", "state")),
+        joinedMs: field.getInt($doc, $p + "/joinedMs", "state"),
+        lastSeenMs: field.getInt($doc, $p + "/lastSeenMs", "state"),
+        leased: field.getInt($doc, $p + "/leased", "state"),
+        done: field.getInt($doc, $p + "/done", "state"),
+        failed: field.getInt($doc, $p + "/failed", "state")
+    };
+}
+
+func readStats(doc as json.Value, p as string) {
+    return KindStats{
+        tasks: field.getInt($doc, $p + "/tasks", "state"),
+        units: field.getInt($doc, $p + "/units", "state"),
+        computeMs: field.getInt($doc, $p + "/computeMs", "state"),
+        overheadMs: field.getInt($doc, $p + "/overheadMs", "state"),
+        unitsPerMs: field.getFloat($doc, $p + "/unitsPerMs", "state")
+    };
+}
+
+/**
+ * A job status by name, as snapshots and displays write it.
+ * @param name {string} "Queued", "Running", "Finished", "Failed" or "Cancelled"
+ * @return {JobStatus} the status
+ * @throws {Error} kind "state" for another name
+ */
+export func jobStatusOf(name as string) {
+    match ($name) {
+        when "Queued" { return JobStatus.Queued; }
+        when "Running" { return JobStatus.Running; }
+        when "Finished" { return JobStatus.Finished; }
+        when "Failed" { return JobStatus.Failed; }
+        when "Cancelled" { return JobStatus.Cancelled; }
+    }
+    fail("unknown job status " + $name);
+}
+
+/**
+ * A task status by name.
+ * @param name {string} "Queued" or "Leased"
+ * @return {TaskStatus} the status
+ * @throws {Error} kind "state" for another name
+ */
+export func taskStatusOf(name as string) {
+    match ($name) {
+        when "Queued" { return TaskStatus.Queued; }
+        when "Leased" { return TaskStatus.Leased; }
+    }
+    fail("unknown task status " + $name);
+}
+
+/**
+ * A node status by name.
+ * @param name {string} "Active", "Paused", "Draining" or "Gone"
+ * @return {NodeStatus} the status
+ * @throws {Error} kind "state" for another name
+ */
+export func nodeStatusOf(name as string) {
+    match ($name) {
+        when "Active" { return NodeStatus.Active; }
+        when "Paused" { return NodeStatus.Paused; }
+        when "Draining" { return NodeStatus.Draining; }
+        when "Gone" { return NodeStatus.Gone; }
+    }
+    fail("unknown node status " + $name);
 }
 
 # --- internals ------------------------------------------------------------------
