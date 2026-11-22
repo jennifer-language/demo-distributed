@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: LGPL-3.0-only
+# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
+#
+# The full gate (scripts/check.sh) on every push and pull request, against the tip of
+# Jennifer's main branch: the floor is 0.28.0, which only a development build satisfies
+# until it is released. A weekly run catches upstream changes without a push of our own.
+
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+    tags-ignore: ["*.*.*"]
+  pull_request:
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Build jennifer from main
+        # The bundled modules (args.j, flatdb.j, screen.j, ...) are Jennifer source that a
+        # package installs separately; JENNIFER_SYSMODDIR points at the checkout's copy.
+        run: |
+          git clone --depth 1 https://github.com/jennifer-language/jennifer.git "$RUNNER_TEMP/jennifer"
+          cd "$RUNNER_TEMP/jennifer"
+          go build -o "$RUNNER_TEMP/bin/jennifer" ./cmd/jennifer
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "JENNIFER_SYSMODDIR=$RUNNER_TEMP/jennifer/modules" >> "$GITHUB_ENV"
+          echo "jennifer main @ $(git rev-parse --short HEAD)"
+
+      - name: Check
+        run: sh scripts/check.sh

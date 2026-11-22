@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: LGPL-3.0-only
+# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
+# pragma-jennifer-version: >=0.28.0
+#
+# White-box tests for cli.j: defaults, validation, address normalisation, the token
+# precedence and the exit statuses of `main`. Run with:
+#
+#     jennifer test src/cli_test.j
+
+use testing;
+use strings;
+
+# --- helpers: a command line as one string, split on spaces --------------------
+
+func parseLine(line as string) {
+    def argv as list of string init ["distributed"];
+    for (def word in strings.split($line, " ")) {
+        if ($word != "") {
+            $argv[] = $word;
+        }
+    }
+    return args.parse(parser(), $argv);
+}
+
+func masterFrom(line as string) {
+    return masterConfig(parseLine("master " + $line), "");
+}
+
+func workerFrom(line as string) {
+    return workerConfig(parseLine("worker " + $line), "");
+}
+
+func submitFrom(line as string) {
+    return submitConfig(parseLine("submit " + $line), "");
+}
+
+# --- master ---------------------------------------------------------------------
+
+func testMasterDefaults() {
+    def c as MasterConfig init masterFrom("");
+    testing.assertEqual($c.dataDir, DEFAULT_DATA_DIR);
+    testing.assertEqual($c.port, DEFAULT_PORT);
+    testing.assertEqual($c.discoveryPort, DEFAULT_DISCOVERY_PORT);
+    testing.assertFalse($c.headless);
+    testing.assertFalse($c.exitWhenDone);
+    testing.assertEqual($c.persistMs, DEFAULT_PERSIST_MS);
+    testing.assertEqual($c.taskMs, DEFAULT_TASK_MS);
+    testing.assertEqual($c.token, "");
+}
+
+func testMasterFlags() {
+    def c as MasterConfig init masterFrom("-d /tmp/d -p 0 --discovery-port 0 --headless " +
+        "--exit-when-done --persist-ms 50 --task-ms 900");
+    testing.assertEqual($c.dataDir, "/tmp/d");
+    testing.assertEqual($c.port, 0);
+    testing.assertEqual($c.discoveryPort, 0);
+    testing.assertTrue($c.headless);
+    testing.assertTrue($c.exitWhenDone);
+    testing.assertEqual($c.persistMs, 50);
+    testing.assertEqual($c.taskMs, 900);
+}
+
+func testMasterRejectsOutOfRange() {
+    testing.assertThrowsArgs("masterFrom", ["--port 65536"], "cli");
+    testing.assertThrowsArgs("masterFrom", ["--port -1"], "cli");
+    testing.assertThrowsArgs("masterFrom", ["--persist-ms 5"], "cli");
+    testing.assertThrowsArgs("masterFrom", ["--task-ms 0"], "cli");
+}
+
+func testMasterRejectsBadNumber() {
+    testing.assertThrowsArgs("masterFrom", ["--port eighty"], "args");
+}
+
+# --- worker ---------------------------------------------------------------------
+
+func testWorkerDefaults() {
+    def c as WorkerConfig init workerFrom("");
+    testing.assertEqual($c.master, "");
+    testing.assertEqual($c.slots, 0);
+    testing.assertEqual(len($c.queues), 0);
+    testing.assertEqual($c.name, "");
+    testing.assertEqual($c.discoveryPort, DEFAULT_DISCOVERY_PORT);
+}
+
+func testWorkerFlags() {
+    def c as WorkerConfig init workerFrom("-m node1 -s 8 -q pi,wordcount -n w1");
+    testing.assertEqual($c.master, "node1:7400");
+    testing.assertEqual($c.slots, 8);
+    testing.assertEqual($c.queues, ["pi", "wordcount"]);
+    testing.assertEqual($c.name, "w1");
+}
+
+func testWorkerQueueListIsTrimmed() {
+    testing.assertEqual(queueList(" pi , primes2 "), ["pi", "primes2"]);
+    testing.assertEqual(len(queueList("  ")), 0);
+}
+
+func testWorkerRejectsBadQueues() {
+    testing.assertThrowsArgs("workerFrom", ["-q pi,pi"], "cli");
+    testing.assertThrowsArgs("workerFrom", ["-q pi,,wordcount"], "cli");
+    testing.assertThrowsArgs("workerFrom", ["-q Pi"], "cli");
+    testing.assertThrowsArgs("workerFrom", ["-q 2pi"], "cli");
+}
+
+func testWorkerRejectsSlotsOutOfRange() {
+    testing.assertThrowsArgs("workerFrom", ["-s -1"], "cli");
+    testing.assertThrowsArgs("workerFrom", ["-s 1025"], "cli");
+}
+
+func testWorkerDiscoveryPortMustBeReal() {
+    testing.assertThrowsArgs("workerFrom", ["--discovery-port 0"], "cli");
+}
+
+# --- submit ---------------------------------------------------------------------
+
+func testSubmitKindAndDefaults() {
+    def c as SubmitConfig init submitFrom("wordcount");
+    testing.assertEqual($c.kind, "wordcount");
+    testing.assertEqual($c.priority, 0);
+    testing.assertEqual(len($c.options), 0);
+    testing.assertEqual($c.master, "");
+}
+
+func testSubmitOptions() {
+    def c as SubmitConfig init submitFrom("pi -P -3 -o digits=1000 -o start=0 -o note=a=b");
+    testing.assertEqual($c.priority, -3);
+    testing.assertEqual($c.options, {"digits": "1000", "start": "0", "note": "a=b"});
+}
+
+func testSubmitEmptyOptionValueIsKept() {
+    testing.assertEqual(optionMap(["label="]), {"label": ""});
+}
+
+func testSubmitRejectsBadInput() {
+    testing.assertThrowsArgs("submitFrom", ["Pi"], "cli");
+    testing.assertThrowsArgs("submitFrom", ["pi -P 101"], "cli");
+    testing.assertThrowsArgs("submitFrom", ["pi -o digits"], "cli");
+    testing.assertThrowsArgs("submitFrom", ["pi -o =5"], "cli");
+    testing.assertThrowsArgs("submitFrom", ["pi -o a=1 -o a=2"], "cli");
+}
+
+func testSubmitNeedsKind() {
+    testing.assertThrowsArgs("submitFrom", [""], "args");
+}
+
+# --- master address -------------------------------------------------------------
+
+func testAddressAddsDefaultPort() {
+    testing.assertEqual(masterAddress("10.0.0.5"), "10.0.0.5:7400");
+    testing.assertEqual(masterAddress("host.lan"), "host.lan:7400");
+    testing.assertEqual(masterAddress("[::1]"), "[::1]:7400");
+}
+
+func testAddressKeepsGivenPort() {
+    testing.assertEqual(masterAddress("10.0.0.5:9000"), "10.0.0.5:9000");
+    testing.assertEqual(masterAddress("[fe80::1]:1"), "[fe80::1]:1");
+}
+
+func testAddressEmptyMeansDiscover() {
+    testing.assertEqual(masterAddress(""), "");
+}
+
+func testAddressRejectsMalformed() {
+    testing.assertThrowsArgs("masterAddress", ["::1"], "cli");
+    testing.assertThrowsArgs("masterAddress", ["[::1"], "cli");
+    testing.assertThrowsArgs("masterAddress", ["[::1]9000"], "cli");
+    testing.assertThrowsArgs("masterAddress", ["[]:9000"], "cli");
+    testing.assertThrowsArgs("masterAddress", [":9000"], "cli");
+    testing.assertThrowsArgs("masterAddress", ["host:"], "cli");
+    testing.assertThrowsArgs("masterAddress", ["host:0"], "cli");
+    testing.assertThrowsArgs("masterAddress", ["host:65536"], "cli");
+    testing.assertThrowsArgs("masterAddress", ["host:12x"], "cli");
+    testing.assertThrowsArgs("masterAddress", ["host:-1"], "cli");
+}
+
+# --- token ----------------------------------------------------------------------
+
+func testTokenFlagBeatsEnvironment() {
+    def c as WorkerConfig init workerConfig(parseLine("worker --token flag"), "env");
+    testing.assertEqual($c.token, "flag");
+}
+
+func testTokenFallsBackToEnvironment() {
+    def c as MasterConfig init masterConfig(parseLine("master"), "env");
+    testing.assertEqual($c.token, "env");
+}
+
+func testEmptyTokenFlagDisablesEnvironment() {
+    def c as SubmitConfig init submitConfig(parseLine("submit pi --token="), "env");
+    testing.assertEqual($c.token, "");
+}
+
+# --- main -----------------------------------------------------------------------
+
+func testMainHelpAndVersionExitZero() {
+    testing.assertEqual(main(["distributed", "--version"]), 0);
+    testing.assertEqual(main(["distributed", "worker", "--help"]), 0);
+}
+
+func testMainUsageErrors() {
+    testing.assertEqual(main(["distributed"]), EXIT_USAGE);
+    testing.assertEqual(main(["distributed", "bogus"]), EXIT_USAGE);
+    testing.assertEqual(main(["distributed", "master", "--port", "x"]), EXIT_USAGE);
+    testing.assertEqual(main(["distributed", "submit", "Bad"]), EXIT_USAGE);
+}
+
+func testMainValidRoleIsNotYetAvailable() {
+    testing.assertEqual(main(["distributed", "worker", "-s", "2"]), EXIT_UNAVAILABLE);
+}

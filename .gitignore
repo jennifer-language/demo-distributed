@@ -1,0 +1,13 @@
+# The master's data directory when run from the checkout (`--data` default).
+/var/
+
+# Release artefacts.
+/dist/
+
+# `jennifer fmt -w` writes through a temp file in the same directory; one survives only
+# if the process is killed between the write and the fsync.
+.jfmt-*.tmp
+
+# Local working files: the assistant's language reference copy and pending commits.
+/JENNIFER.md
+/commit.txt

@@ -1,0 +1,20 @@
+#!/usr/bin/env -S jennifer run
+# SPDX-License-Identifier: LGPL-3.0-only
+# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
+# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-capability: net
+#
+# distributed - a master, its workers, and job submission, in one command. A thin
+# launcher over the `cli` module, which holds the logic and its tests:
+#
+#     ./bin/distributed master
+#     ./bin/distributed worker --slots 4
+#     ./bin/distributed submit pi --priority 5
+#
+# `bin/` and `src/` must stay siblings: the import is resolved relative to this file.
+
+use os;
+
+import "../src/cli.j" as cli;
+
+exit cli.main(os.ARGS);

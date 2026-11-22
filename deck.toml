@@ -1,0 +1,21 @@
+[package]
+name = "distributed"
+version = "0.1.0"
+description = "Distributed computing framework and demo in Jennifer: a master schedules prioritised tasks to auto-discovered worker nodes and combines their results."
+license = "LGPL-3.0-only"
+authors = ["mplx <jennifer@mplx.dev>"]
+keywords = ["distributed", "scheduler", "cluster", "demo", "framework"]
+bin = "bin/distributed"
+capabilities = ["net"]
+
+[package.urls]
+deck = "https://raw.githubusercontent.com/jennifer-language/demo-distributed/main/deck.toml"
+homepage = "https://github.com/jennifer-language/demo-distributed"
+
+[engines]
+jennifer = ">=0.28.0"
+
+[decks]
+
+[provides]
+distributed = "0.1.0"

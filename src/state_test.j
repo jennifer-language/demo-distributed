@@ -1,0 +1,678 @@
+# SPDX-License-Identifier: LGPL-3.0-only
+# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
+# pragma-jennifer-version: >=0.28.0
+#
+# White-box tests for state.j: the scheduler driven by hand, without a network.
+# The kinds under test:
+#
+#   sum      adds 1..n; tasks are ranges `units` wide (default 10), two per plan call
+#   forever  endless: tasks numbered 0, 1, 2, ...; never done
+#   brittle  like sum, but planning fails past n = 50 and merging fails on a result of -1
+#
+# Run with:
+#
+#     jennifer test src/state_test.j
+
+use testing;
+use json;
+use math;
+use lists;
+
+# --- kinds ----------------------------------------------------------------------
+
+func sumBegin(spec as json.Value) {
+    return kind.Begun{acc: json.map({"total": 0}), cursor: json.map({"next": 1})};
+}
+
+func sumPlan(spec as json.Value, cursor as json.Value, units as int) {
+    def n as int init json.asInt($spec, "/n");
+    def width as int init $units;
+    if ($width == 0) {
+        $width = 10;
+    }
+    def next as int init json.asInt($cursor, "/next");
+    def payloads as list of json.Value;
+    for (def i in 0..2) {
+        if ($next <= $n) {
+            def hi as int init math.min($next + $width - 1, $n);
+            $payloads[] = json.map({"lo": $next, "hi": $hi});
+            $next = $hi + 1;
+        }
+    }
+    return kind.Batch{payloads: $payloads, cursor: json.map({"next": $next}), done: $next > $n};
+}
+
+func sumWork(payload as json.Value) {
+    def lo as int init json.asInt($payload, "/lo");
+    def hi as int init json.asInt($payload, "/hi");
+    def total as int init 0;
+    for (def i in $lo..$hi + 1) {
+        $total = $total + $i;
+    }
+    return kind.Output{result: json.map({"sum": $total}), units: $hi - $lo + 1};
+}
+
+func sumMerge(acc as json.Value, index as int, result as json.Value) {
+    def total as int init json.asInt($acc, "/total") + json.asInt($result, "/sum");
+    return kind.Merged{acc: json.map({"total": $total}), emit: "{$index};"};
+}
+
+func sumFinish(acc as json.Value) {
+    return json.get($acc, "/total");
+}
+
+func sumProgress(acc as json.Value) {
+    return "";
+}
+
+func sumKind() {
+    return kind.Kind{
+        name: "sum",
+        version: "1.0.0",
+        begin: sumBegin,
+        plan: sumPlan,
+        work: sumWork,
+        merge: sumMerge,
+        finish: sumFinish,
+        progress: sumProgress
+    };
+}
+
+func foreverPlan(spec as json.Value, cursor as json.Value, units as int) {
+    def next as int init json.asInt($cursor, "/next");
+    return kind.Batch{
+        payloads: [json.map({"lo": $next, "hi": $next})],
+        cursor: json.map({"next": $next + 1}),
+        done: false
+    };
+}
+
+func foreverKind() {
+    def k as kind.Kind init sumKind();
+    $k.name = "forever";
+    $k.plan = foreverPlan;
+    return $k;
+}
+
+func brittlePlan(spec as json.Value, cursor as json.Value, units as int) {
+    if (json.asInt($cursor, "/next") > 50) {
+        throw Error{kind: "value", message: "cannot plan past 50"};
+    }
+    return sumPlan($spec, $cursor, $units);
+}
+
+func brittleMerge(acc as json.Value, index as int, result as json.Value) {
+    if (json.asInt($result, "/sum") == -1) {
+        throw Error{kind: "value", message: "poisoned result"};
+    }
+    return sumMerge($acc, $index, $result);
+}
+
+func brittleKind() {
+    def k as kind.Kind init sumKind();
+    $k.name = "brittle";
+    $k.plan = brittlePlan;
+    $k.merge = brittleMerge;
+    return $k;
+}
+
+# --- helpers --------------------------------------------------------------------
+
+func fresh() {
+    return create(defaults(), kind.registry([sumKind(), foreverKind(), brittleKind()]));
+}
+
+func spec(n as int) {
+    return json.map({"n": $n});
+}
+
+func refs() {
+    return ["sum@1.0.0", "forever@1.0.0", "brittle@1.0.0"];
+}
+
+# Lease the next task for a node; "" when there is none.
+func leaseNext(s as State, nodeId as string, now as int) {
+    def id as string init pick($s, $nodeId);
+    if ($id != "") {
+        $s = grant($s, $id, $nodeId, 0, $now);
+    }
+    return $s;
+}
+
+# The task a node holds, assuming exactly one.
+func heldBy(s as State, nodeId as string) {
+    for (def id in $s.tasks) {
+        if ($s.tasks[$id].status == TaskStatus.Leased and $s.tasks[$id].nodeId == $nodeId) {
+            return $id;
+        }
+    }
+    return "";
+}
+
+func resultOf(s as State, taskId as string) {
+    def o as kind.Output init kind.work($s.kinds["sum"], $s.tasks[$taskId].payload);
+    return $o.result;
+}
+
+# Run every task of every open job on one node, leasing and completing in turn.
+func runToEnd(s as State, nodeId as string, now as int) {
+    def guard as int init 0;
+    while (not isIdle($s) and $guard < 100000) {
+        def id as string init pick($s, $nodeId);
+        if ($id == "") {
+            # Planning more may also end a job (a kind that fails to plan).
+            $s = refill($s, $now);
+        } else {
+            $s = grant($s, $id, $nodeId, 0, $now);
+            $s = complete($s, $id, $nodeId, resultOf($s, $id), 1, 10, $now + 5);
+        }
+        $guard = $guard + 1;
+    }
+    return $s;
+}
+
+func badLimits() {
+    def l as Limits init defaults();
+    $l.leaseMs = $l.heartbeatMs;
+    create($l, kind.registry([sumKind()]));
+}
+
+func submitUnknown() {
+    submit(fresh(), "nope", 0, spec(1), 0);
+}
+
+func submitPriority(p as int) {
+    submit(fresh(), "sum", $p, spec(1), 0);
+}
+
+func grantTwice() {
+    def s as State init fresh();
+    $s = register($s, "w", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = grant($s, "j1.0", "n1", 0, 0);
+    $s = grant($s, "j1.0", "n1", 0, 0);
+}
+
+func heartbeatGone() {
+    def s as State init fresh();
+    $s = register($s, "w", refs(), 1, 0);
+    $s = control($s, "n1", "leave", 0);
+    $s = heartbeat($s, "n1", 1);
+}
+
+func resumeDraining() {
+    def s as State init fresh();
+    $s = register($s, "w", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = control($s, "n1", "drain", 0);
+    $s = control($s, "n1", "resume", 0);
+}
+
+func cancelTwice() {
+    def s as State init fresh();
+    $s = submit($s, "sum", 0, spec(10), 0);
+    $s = cancel($s, "j1", 1);
+    $s = cancel($s, "j1", 2);
+}
+
+# --- construction and submission ------------------------------------------------
+
+func testCreateRejectsBadLimits() {
+    testing.assertThrows("badLimits", "state");
+}
+
+func testCreateMakesAQueuePerKind() {
+    def s as State init fresh();
+    testing.assertEqual(maps.keys($s.queues), ["sum", "forever", "brittle"]);
+    testing.assertTrue(isIdle($s));
+}
+
+func testSubmitRejectsUnknownKindAndPriority() {
+    testing.assertThrows("submitUnknown", "state");
+    testing.assertThrowsArgs("submitPriority", [101], "state");
+    testing.assertThrowsArgs("submitPriority", [-101], "state");
+}
+
+func testSubmitPlansTheFirstWindow() {
+    def s as State init fresh();
+    testing.assertEqual(nextJobId($s), "j1");
+    $s = submit($s, "sum", 0, spec(100), 1000);
+    def j as Job init job($s, "j1");
+    testing.assertEqual($j.status, JobStatus.Queued);
+    # No workers yet: the minimum window of 2, one plan call of two tasks.
+    testing.assertEqual($j.planned, 2);
+    testing.assertEqual($j.queued, 2);
+    testing.assertFalse($j.planDone);
+    testing.assertEqual(queue.size($s.queues["sum"]), 2);
+    testing.assertEqual(nextJobId($s), "j2");
+    testing.assertFalse(isIdle($s));
+}
+
+func testEmptyJobFinishesAtOnce() {
+    def s as State init submit(fresh(), "sum", 0, spec(0), 5);
+    def j as Job init job($s, "j1");
+    testing.assertEqual($j.status, JobStatus.Finished);
+    testing.assertEqual(json.asInt($j.result), 0);
+    testing.assertEqual($j.finishedMs, 5);
+}
+
+# --- nodes and windows ----------------------------------------------------------
+
+func testRegisterMatchesExactVersions() {
+    def s as State init fresh();
+    testing.assertEqual(nextNodeId($s), "n1");
+    $s = register($s, "w1", ["sum@1.0.0", "forever@2.0.0", "other@1.0.0"], 4, 0);
+    testing.assertEqual(node($s, "n1").queues, ["sum"]);
+    testing.assertEqual(node($s, "n1").status, NodeStatus.Active);
+    testing.assertEqual(nextNodeId($s), "n2");
+}
+
+func testWindowFollowsActiveSlots() {
+    def s as State init fresh();
+    testing.assertEqual(window($s, "sum"), 2);
+    $s = register($s, "w1", refs(), 3, 0);
+    $s = register($s, "w2", ["forever@1.0.0"], 5, 0);
+    testing.assertEqual(window($s, "sum"), 6);
+    testing.assertEqual(window($s, "forever"), 16);
+    $s = control($s, "n1", "pause", 0);
+    testing.assertEqual(window($s, "sum"), 2);
+}
+
+func testRefillTopsUpToTheWindow() {
+    def s as State init fresh();
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    $s = register($s, "w1", refs(), 3, 0);
+    $s = refill($s, 0);
+    testing.assertEqual(job($s, "j1").queued, 6);
+}
+
+# --- leasing --------------------------------------------------------------------
+
+func testPickAndGrant() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    testing.assertEqual(pick($s, "n1"), "j1.0");
+    $s = grant($s, "j1.0", "n1", 0, 100);
+    def t as Task init openTask($s, "j1.0");
+    testing.assertEqual($t.status, TaskStatus.Leased);
+    testing.assertEqual($t.attempts, 1);
+    testing.assertEqual($t.deadlineMs, 100 + defaults().leaseMs);
+    testing.assertEqual(job($s, "j1").status, JobStatus.Running);
+    testing.assertEqual(job($s, "j1").startedMs, 100);
+    testing.assertEqual(node($s, "n1").leased, 1);
+    testing.assertEqual(pick($s, "n1"), "j1.1");
+}
+
+func testGrantRefusesALeasedTask() {
+    testing.assertThrows("grantTwice", "state");
+}
+
+func testPickPrefersPriorityAcrossQueues() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 1, spec(100), 0);
+    $s = submit($s, "forever", 5, json.map(), 0);
+    testing.assertEqual(pick($s, "n1"), "j2.0");
+}
+
+func testPickServesOnlyTheNodesQueues() {
+    def s as State init fresh();
+    $s = register($s, "w1", ["forever@1.0.0"], 1, 0);
+    $s = submit($s, "sum", 9, spec(100), 0);
+    testing.assertEqual(pick($s, "n1"), "");
+}
+
+func testPausedNodeGetsNothing() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = control($s, "n1", "pause", 0);
+    testing.assertEqual(pick($s, "n1"), "");
+    $s = control($s, "n1", "resume", 0);
+    testing.assertEqual(pick($s, "n1"), "j1.0");
+}
+
+func testSetPriorityReorders() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    testing.assertEqual(pick($s, "n1"), "j1.0");
+    $s = setPriority($s, "j2", 3);
+    testing.assertEqual(pick($s, "n1"), "j2.0");
+}
+
+# --- results --------------------------------------------------------------------
+
+func testCompleteMergesAndFinishes() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(15), 0);
+    $s = leaseNext($s, "n1", 0);
+    testing.assertTrue(accepts($s, "j1.0"));
+    $s = complete($s, "j1.0", "n1", json.map({"sum": 55}), 10, 40, 50);
+    testing.assertFalse(accepts($s, "j1.0"));
+    testing.assertEqual(json.asInt(job($s, "j1").acc, "/total"), 55);
+    testing.assertEqual(outbox($s, "j1"), "0;");
+    testing.assertEqual(node($s, "n1").done, 1);
+    testing.assertEqual(node($s, "n1").leased, 0);
+    $s = leaseNext($s, "n1", 60);
+    $s = complete($s, "j1.1", "n1", json.map({"sum": 65}), 5, 10, 80);
+    def j as Job init job($s, "j1");
+    testing.assertEqual($j.status, JobStatus.Finished);
+    testing.assertEqual(json.asInt($j.result), 120);
+    testing.assertEqual($j.outbox, "0;1;");
+    testing.assertTrue(isIdle($s));
+    $s = clearOutbox($s, "j1");
+    testing.assertEqual(outbox($s, "j1"), "");
+}
+
+func testRunMatchesTheLocalRunner() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 2, 0);
+    $s = submit($s, "sum", 0, spec(997), 0);
+    $s = submit($s, "sum", 4, spec(10), 0);
+    $s = runToEnd($s, "n1", 10);
+    testing.assertEqual(
+        json.asInt(job($s, "j1").result),
+        json.asInt(kind.runLocal(sumKind(), spec(997), 0, 0)));
+    testing.assertEqual(json.asInt(job($s, "j2").result), 55);
+    def c as Counts init counts($s);
+    testing.assertEqual($c.jobsFinished, 2);
+    testing.assertEqual($c.tasksQueued, 0);
+    testing.assertEqual($c.tasksLeased, 0);
+    testing.assertEqual(len($s.tasks), 0);
+}
+
+func testResultsInAnyOrder() {
+    # Four nodes take tasks; results come back in a shuffled order.
+    math.randSeed(7);
+    def s as State init fresh();
+    for (def i in 0..4) {
+        $s = register($s, "w{$i}", refs(), 1, 0);
+    }
+    $s = submit($s, "sum", 0, spec(500), 0);
+    def guard as int init 0;
+    while (not isIdle($s) and $guard < 1000) {
+        def held as list of string;
+        for (def n in $s.nodeOrder) {
+            $s = leaseNext($s, $n, $guard);
+            def h as string init heldBy($s, $n);
+            if ($h != "") {
+                $held[] = $h;
+            }
+        }
+        for (def id in lists.shuffle($held)) {
+            $s = complete($s, $id, $s.tasks[$id].nodeId, resultOf($s, $id), 1, 1, $guard);
+        }
+        $s = refill($s, $guard);
+        $guard = $guard + 1;
+    }
+    testing.assertEqual(json.asInt(job($s, "j1").result), 125250);
+}
+
+func testDuplicateResultIsIgnored() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = complete($s, "j1.0", "n1", json.map({"sum": 55}), 1, 1, 1);
+    $s = complete($s, "j1.0", "n1", json.map({"sum": 55}), 1, 1, 2);
+    testing.assertEqual(json.asInt(job($s, "j1").acc, "/total"), 55);
+    testing.assertEqual(job($s, "j1").done, 1);
+}
+
+func testLateResultFromALostNodeStillCounts() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = register($s, "w2", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = leaseNext($s, "n1", 0);
+    # n1 goes silent (a network partition, say); n2 keeps beating. n1 is declared gone
+    # and its task goes back to the queue.
+    def later as int init defaults().nodeTimeoutMs + 1;
+    $s = heartbeat($s, "n2", $later);
+    $s = expire($s, $later);
+    testing.assertEqual(node($s, "n1").status, NodeStatus.Gone);
+    testing.assertEqual(openTask($s, "j1.0").status, TaskStatus.Queued);
+    # Then n1's result arrives after all: first result wins, the queued copy is withdrawn.
+    $s = complete($s, "j1.0", "n1", json.map({"sum": 55}), 1, 1, $later + 1);
+    testing.assertFalse(maps.has($s.tasks, "j1.0"));
+    # Two nodes of one slot: a window of 4, so j1.1 .. j1.3 are still queued.
+    testing.assertEqual(job($s, "j1").queued, 3);
+    testing.assertEqual(pick($s, "n2"), "j1.1");
+    testing.assertEqual(json.asInt(job($s, "j1").acc, "/total"), 55);
+}
+
+func testLostSlotReturnsOnlyItsTask() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 2, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = grant($s, "j1.0", "n1", 0, 0);
+    $s = grant($s, "j1.1", "n1", 1, 0);
+    $s = slotLost($s, "n1", 1, 5);
+    testing.assertEqual(openTask($s, "j1.0").status, TaskStatus.Leased);
+    testing.assertEqual(openTask($s, "j1.1").status, TaskStatus.Queued);
+    testing.assertEqual(node($s, "n1").leased, 1);
+    testing.assertEqual($s.retries, 1);
+}
+
+func testLeaseWithoutHeartbeatExpires() {
+    # A node that registered but whose heartbeats stopped: both its lease and the
+    # node run out; the lease's task is queued once, not twice.
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = expire($s, defaults().leaseMs + defaults().nodeTimeoutMs);
+    testing.assertEqual(openTask($s, "j1.0").status, TaskStatus.Queued);
+    testing.assertEqual($s.retries, 1);
+    testing.assertEqual(queue.size($s.queues["sum"]), 2);
+}
+
+func testOnlyTheLeaseholderIsMeasured() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = register($s, "w2", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = complete($s, "j1.0", "n2", json.map({"sum": 55}), 10, 100, 500);
+    testing.assertEqual($s.stats["sum"].tasks, 0);
+    $s = leaseNext($s, "n1", 1000);
+    $s = complete($s, "j1.1", "n1", json.map({"sum": 155}), 10, 100, 1300);
+    testing.assertEqual($s.stats["sum"].tasks, 1);
+    testing.assertEqual($s.stats["sum"].computeMs, 100);
+    testing.assertEqual($s.stats["sum"].overheadMs, 200);
+}
+
+# --- sizing tasks ---------------------------------------------------------------
+
+func testUnitBudgetFollowsMeasurements() {
+    def s as State init fresh();
+    testing.assertEqual(unitBudget($s, "sum"), 0);
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100000), 0);
+    $s = leaseNext($s, "n1", 0);
+    # 10 units in 100 ms: 0.1 per ms; a 2000 ms task is 200 units.
+    $s = complete($s, "j1.0", "n1", json.map({"sum": 0}), 10, 100, 110);
+    testing.assertEqual(unitBudget($s, "sum"), 200);
+    $s = refill($s, 200);
+    def last as int init job($s, "j1").planned - 1;
+    def p as json.Value init openTask($s, "j1.{$last}").payload;
+    testing.assertEqual(json.asInt($p, "/hi") - json.asInt($p, "/lo") + 1, 200);
+    # A faster sample moves the average 30 % of the way: 0.7 * 0.1 + 0.3 * 1.0 = 0.37.
+    $s = leaseNext($s, "n1", 300);
+    $s = complete($s, "j1.1", "n1", json.map({"sum": 0}), 100, 100, 400);
+    testing.assertEqual(unitBudget($s, "sum"), 740);
+}
+
+# --- failures, expiry and lost nodes --------------------------------------------
+
+func testReportedFailureRequeuesThenFailsTheJob() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    for (def attempt in 1..defaults().maxAttempts + 1) {
+        testing.assertEqual(pick($s, "n1"), "j1.0");
+        $s = grant($s, "j1.0", "n1", 0, $attempt);
+        $s = reportFailure($s, "j1.0", "n1", "limit", "too big", $attempt);
+    }
+    def j as Job init job($s, "j1");
+    testing.assertEqual($j.status, JobStatus.Failed);
+    testing.assertContains($j.error, "j1.0 failed 3 times, last: limit: too big");
+    testing.assertEqual($s.retries, 2);
+    testing.assertEqual(node($s, "n1").failed, 3);
+    testing.assertEqual(node($s, "n1").leased, 0);
+    testing.assertEqual(len($s.tasks), 0);
+    testing.assertEqual(queue.size($s.queues["sum"]), 0);
+}
+
+func testFailureFromANonHolderIsIgnored() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = register($s, "w2", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = reportFailure($s, "j1.0", "n2", "x", "y", 1);
+    testing.assertEqual(openTask($s, "j1.0").status, TaskStatus.Leased);
+}
+
+func testHeartbeatRenewsLeases() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = leaseNext($s, "n1", 0);
+    def step as int init defaults().heartbeatMs;
+    for (def i in 1..20) {
+        $s = heartbeat($s, "n1", $i * $step);
+        $s = expire($s, $i * $step);
+    }
+    testing.assertEqual(openTask($s, "j1.0").status, TaskStatus.Leased);
+    testing.assertEqual($s.retries, 0);
+}
+
+func testSilentNodeIsGoneAndItsTasksReturn() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 2, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = expire($s, defaults().nodeTimeoutMs);
+    testing.assertEqual(node($s, "n1").status, NodeStatus.Active);
+    $s = expire($s, defaults().nodeTimeoutMs + 1);
+    testing.assertEqual(node($s, "n1").status, NodeStatus.Gone);
+    testing.assertEqual(node($s, "n1").leased, 0);
+    testing.assertEqual(job($s, "j1").leased, 0);
+    testing.assertEqual($s.retries, 2);
+    testing.assertEqual(counts($s).nodesGone, 1);
+}
+
+func testGoneNodeCannotHeartbeat() {
+    testing.assertThrows("heartbeatGone", "state");
+}
+
+# --- node control ---------------------------------------------------------------
+
+func testDrainFinishesLeasesThenLeaves() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = control($s, "n1", "drain", 1);
+    testing.assertEqual(node($s, "n1").status, NodeStatus.Draining);
+    testing.assertEqual(pick($s, "n1"), "");
+    $s = complete($s, "j1.0", "n1", json.map({"sum": 55}), 1, 1, 2);
+    testing.assertEqual(node($s, "n1").status, NodeStatus.Gone);
+    testing.assertEqual(job($s, "j1").done, 1);
+}
+
+func testDrainWithNothingHeldLeavesAtOnce() {
+    def s as State init register(fresh(), "w1", refs(), 1, 0);
+    $s = control($s, "n1", "drain", 1);
+    testing.assertEqual(node($s, "n1").status, NodeStatus.Gone);
+}
+
+func testLeaveReturnsLeases() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = control($s, "n1", "leave", 1);
+    testing.assertEqual(node($s, "n1").status, NodeStatus.Gone);
+    testing.assertEqual(openTask($s, "j1.0").status, TaskStatus.Queued);
+}
+
+func testResumeOfADrainingNodeIsRefused() {
+    testing.assertThrows("resumeDraining", "state");
+}
+
+# --- cancelling -----------------------------------------------------------------
+
+func testCancelDropsTasksAndIgnoresLateResults() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(100), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = cancel($s, "j1", 5);
+    def j as Job init job($s, "j1");
+    testing.assertEqual($j.status, JobStatus.Cancelled);
+    testing.assertEqual($j.finishedMs, 5);
+    testing.assertEqual(len($s.tasks), 0);
+    testing.assertEqual(node($s, "n1").leased, 0);
+    testing.assertFalse(accepts($s, "j1.0"));
+    $s = complete($s, "j1.0", "n1", json.map({"sum": 55}), 1, 1, 6);
+    testing.assertEqual(job($s, "j1").done, 0);
+    testing.assertTrue(isIdle($s));
+    testing.assertEqual(counts($s).jobsCancelled, 1);
+}
+
+func testCancelAClosedJobIsRefused() {
+    testing.assertThrows("cancelTwice", "state");
+}
+
+# --- endless jobs and failing kinds ---------------------------------------------
+
+func testEndlessJobKeepsItsWindowFull() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 2, 0);
+    $s = submit($s, "forever", 0, json.map(), 0);
+    testing.assertEqual(job($s, "j1").queued, 4);
+    for (def i in 0..50) {
+        $s = leaseNext($s, "n1", $i);
+        def id as string init heldBy($s, "n1");
+        $s = complete($s, $id, "n1", resultOf($s, $id), 1, 1, $i);
+        $s = refill($s, $i);
+    }
+    def j as Job init job($s, "j1");
+    testing.assertEqual($j.status, JobStatus.Running);
+    testing.assertEqual($j.done, 50);
+    testing.assertEqual($j.queued, 4);
+    # The endless kind numbers its tasks from 1: 1 + ... + 50.
+    testing.assertEqual(json.asInt($j.acc, "/total"), 1275);
+}
+
+func testPlanningErrorFailsOnlyThatJob() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "brittle", 0, spec(1000), 0);
+    $s = submit($s, "sum", 0, spec(10), 0);
+    $s = runToEnd($s, "n1", 1);
+    testing.assertEqual(job($s, "j1").status, JobStatus.Failed);
+    testing.assertContains(job($s, "j1").error, "planning failed: value: cannot plan past 50");
+    testing.assertEqual(job($s, "j2").status, JobStatus.Finished);
+}
+
+func testMergeErrorFailsTheJob() {
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "brittle", 0, spec(100), 0);
+    $s = leaseNext($s, "n1", 0);
+    $s = complete($s, "j1.0", "n1", json.map({"sum": -1}), 1, 1, 1);
+    testing.assertEqual(job($s, "j1").status, JobStatus.Failed);
+    testing.assertContains(
+        job($s, "j1").error,
+        "merge of task j1.0 failed: value: poisoned result");
+    testing.assertEqual(node($s, "n1").leased, 0);
+}

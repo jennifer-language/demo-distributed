@@ -1,0 +1,293 @@
+# SPDX-License-Identifier: LGPL-3.0-only
+# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
+# pragma-jennifer-version: >=0.28.0
+#
+# White-box tests for kind.j: names, references, validation, the registry, the
+# checked calls and the local runner. The kinds under test are defined here:
+#
+#   sum    adds the integers 1..n; a task is a range, `units` numbers wide (default 10);
+#          the output streams each range's sum as "index:sum\n"
+#   bad    returns shapes the wrappers must refuse
+#
+# Run with:
+#
+#     jennifer test src/kind_test.j
+
+use testing;
+use json;
+use math;
+
+# --- the sum kind ---------------------------------------------------------------
+
+func sumBegin(spec as json.Value) {
+    return Begun{acc: json.map({"total": 0, "tasks": 0}), cursor: json.map({"next": 1})};
+}
+
+func sumPlan(spec as json.Value, cursor as json.Value, units as int) {
+    def n as int init json.asInt($spec, "/n");
+    def width as int init $units;
+    if ($width == 0) {
+        $width = 10;
+    }
+    def next as int init json.asInt($cursor, "/next");
+    def payloads as list of json.Value;
+    # Two tasks per call, so planning takes several calls.
+    for (def i in 0..2) {
+        if ($next <= $n) {
+            def hi as int init math.min($next + $width - 1, $n);
+            $payloads[] = json.map({"lo": $next, "hi": $hi});
+            $next = $hi + 1;
+        }
+    }
+    return Batch{payloads: $payloads, cursor: json.map({"next": $next}), done: $next > $n};
+}
+
+func sumWork(payload as json.Value) {
+    def lo as int init json.asInt($payload, "/lo");
+    def hi as int init json.asInt($payload, "/hi");
+    def total as int init 0;
+    for (def i in $lo..$hi + 1) {
+        $total = $total + $i;
+    }
+    return Output{result: json.map({"sum": $total}), units: $hi - $lo + 1};
+}
+
+func sumMerge(acc as json.Value, index as int, result as json.Value) {
+    def s as int init json.asInt($result, "/sum");
+    def next as json.Value init json.map({
+        "total": json.asInt($acc, "/total") + $s,
+        "tasks": json.asInt($acc, "/tasks") + 1
+    });
+    return Merged{acc: $next, emit: "{$index}:{$s}\n"};
+}
+
+func sumFinish(acc as json.Value) {
+    return json.get($acc, "/total");
+}
+
+func sumProgress(acc as json.Value) {
+    def tasks as int init json.asInt($acc, "/tasks");
+    return "{$tasks} tasks";
+}
+
+func sumKind() {
+    return Kind{
+        name: "sum",
+        version: "1.0.0",
+        begin: sumBegin,
+        plan: sumPlan,
+        work: sumWork,
+        merge: sumMerge,
+        finish: sumFinish,
+        progress: sumProgress
+    };
+}
+
+func spec(n as int) {
+    return json.map({"n": $n});
+}
+
+# --- a kind that misbehaves -----------------------------------------------------
+
+func badPlanTooMany(spec as json.Value, cursor as json.Value, units as int) {
+    def payloads as list of json.Value;
+    for (def i in 0..MAX_BATCH + 1) {
+        $payloads[] = json.map({"i": $i});
+    }
+    return Batch{payloads: $payloads, cursor: $cursor, done: true};
+}
+
+func badPlanStuck(spec as json.Value, cursor as json.Value, units as int) {
+    def none as list of json.Value;
+    return Batch{payloads: $none, cursor: $cursor, done: false};
+}
+
+func badWorkNegative(payload as json.Value) {
+    return Output{result: $payload, units: -1};
+}
+
+func badWorkWrongType(payload as json.Value) {
+    return "not an Output";
+}
+
+func withPlan(k as Kind, fn as func) {
+    $k.plan = $fn;
+    return $k;
+}
+
+func withWork(k as Kind, fn as func) {
+    $k.work = $fn;
+    return $k;
+}
+
+func planTooMany() {
+    plan(withPlan(sumKind(), badPlanTooMany), spec(5), json.map(), 0);
+}
+
+func runStuck() {
+    runLocal(withPlan(sumKind(), badPlanStuck), spec(5), 0, 0);
+}
+
+func workNegative() {
+    work(withWork(sumKind(), badWorkNegative), json.map());
+}
+
+func workWrongType() {
+    work(withWork(sumKind(), badWorkWrongType), json.map());
+}
+
+func planNegativeBudget() {
+    plan(sumKind(), spec(5), json.map({"next": 1}), -1);
+}
+
+func validateWith(name as string, version as string) {
+    def k as Kind init sumKind();
+    $k.name = $name;
+    $k.version = $version;
+    validate($k);
+}
+
+func validateMissingFunction() {
+    def k as Kind init sumKind();
+    def none as func;
+    $k.finish = $none;
+    validate($k);
+}
+
+func registerTwice() {
+    registry([sumKind(), sumKind()]);
+}
+
+# --- names and references -------------------------------------------------------
+
+func testIsName() {
+    testing.assertTrue(isName("pi"));
+    testing.assertTrue(isName("wordcount2"));
+    testing.assertFalse(isName(""));
+    testing.assertFalse(isName("2pi"));
+    testing.assertFalse(isName("Pi"));
+    testing.assertFalse(isName("word-count"));
+    testing.assertFalse(isName("word_count"));
+    testing.assertTrue(isName("abcdefghijklmnopqrstuvwxyzabcdef"));
+    testing.assertFalse(isName("abcdefghijklmnopqrstuvwxyzabcdefg"));
+}
+
+func testRefAndRefName() {
+    testing.assertEqual(ref(sumKind()), "sum@1.0.0");
+    testing.assertEqual(refName("sum@1.0.0"), "sum");
+    testing.assertEqual(refName("pi@2.1.0-beta.1"), "pi");
+}
+
+func testRefNameRejectsMalformed() {
+    testing.assertThrowsArgs("refName", ["sum"], "kind");
+    testing.assertThrowsArgs("refName", ["@1.0.0"], "kind");
+    testing.assertThrowsArgs("refName", ["sum@"], "kind");
+    testing.assertThrowsArgs("refName", ["sum@one"], "kind");
+    testing.assertThrowsArgs("refName", ["Sum@1.0.0"], "kind");
+}
+
+# --- validation and registry ----------------------------------------------------
+
+func testValidateAcceptsTheSumKind() {
+    testing.assertEqual(validate(sumKind()).name, "sum");
+}
+
+func testValidateRejectsBadNameOrVersion() {
+    testing.assertThrowsArgs("validateWith", ["Sum", "1.0.0"], "kind");
+    testing.assertThrowsArgs("validateWith", ["sum", "1.0"], "kind");
+    testing.assertThrowsArgs("validateWith", ["sum", ""], "kind");
+}
+
+func testValidateRejectsMissingFunction() {
+    testing.assertThrows("validateMissingFunction", "kind");
+}
+
+func testRegistryIndexesByName() {
+    def r as map of string to Kind init registry([sumKind()]);
+    testing.assertEqual(len($r), 1);
+    testing.assertEqual($r["sum"].version, "1.0.0");
+}
+
+func testRegistryRejectsDuplicates() {
+    testing.assertThrows("registerTwice", "kind");
+}
+
+# --- checked calls --------------------------------------------------------------
+
+func testPlanIsLazyAndCursorDriven() {
+    def k as Kind init sumKind();
+    def b as Begun init begin($k, spec(45));
+    def first as Batch init plan($k, spec(45), $b.cursor, 0);
+    testing.assertEqual(len($first.payloads), 2);
+    testing.assertFalse($first.done);
+    testing.assertEqual(json.asInt($first.payloads[1], "/lo"), 11);
+    def second as Batch init plan($k, spec(45), $first.cursor, 0);
+    testing.assertEqual(json.asInt($second.payloads[0], "/lo"), 21);
+    def third as Batch init plan($k, spec(45), $second.cursor, 0);
+    testing.assertEqual(len($third.payloads), 1);
+    testing.assertTrue($third.done);
+}
+
+func testPlanUsesTheUnitBudget() {
+    def b as Batch init plan(sumKind(), spec(100), json.map({"next": 1}), 50);
+    testing.assertEqual(json.asInt($b.payloads[0], "/hi"), 50);
+}
+
+func testPlanRefusesTooManyTasks() {
+    testing.assertThrows("planTooMany", "limit");
+}
+
+func testPlanRefusesNegativeBudget() {
+    testing.assertThrows("planNegativeBudget", "kind");
+}
+
+func testWorkReportsUnits() {
+    def o as Output init work(sumKind(), json.map({"lo": 1, "hi": 4}));
+    testing.assertEqual(json.asInt($o.result, "/sum"), 10);
+    testing.assertEqual($o.units, 4);
+}
+
+func testWorkRefusesNegativeUnits() {
+    testing.assertThrows("workNegative", "kind");
+}
+
+func testWorkRefusesWrongType() {
+    testing.assertThrows("workWrongType", "runtime");
+}
+
+func testMergeEmitsText() {
+    def m as Merged init merge(
+        sumKind(),
+        json.map({"total": 1, "tasks": 1}),
+        3,
+        json.map({"sum": 9}));
+    testing.assertEqual(json.asInt($m.acc, "/total"), 10);
+    testing.assertEqual($m.emit, "3:9\n");
+    testing.assertEqual(progress(sumKind(), $m.acc), "2 tasks");
+}
+
+# --- the local runner -----------------------------------------------------------
+
+func testRunLocalMatchesTheFormula() {
+    def r as json.Value init runLocal(sumKind(), spec(1000), 0, 0);
+    testing.assertEqual(json.asInt($r), 500500);
+}
+
+func testRunLocalResultDoesNotDependOnTaskSize() {
+    def a as json.Value init runLocal(sumKind(), spec(997), 1, 0);
+    def b as json.Value init runLocal(sumKind(), spec(997), 333, 0);
+    testing.assertEqual(json.asInt($a), json.asInt($b));
+}
+
+func testRunLocalStopsAtMaxTasks() {
+    # Ten numbers per task, three tasks: 1..30.
+    testing.assertEqual(json.asInt(runLocal(sumKind(), spec(1000), 0, 3)), 465);
+}
+
+func testRunLocalEmptyJob() {
+    testing.assertEqual(json.asInt(runLocal(sumKind(), spec(0), 0, 0)), 0);
+}
+
+func testRunLocalRefusesAStuckPlan() {
+    testing.assertThrows("runStuck", "kind");
+}
