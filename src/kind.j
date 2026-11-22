@@ -29,7 +29,13 @@
  * nothing to stream returns "".
  *
  * Specs, cursors, payloads, results and accumulators are `json.Value`: that is what
- * crosses the network and what the master persists.
+ * crosses the network and what the master persists. A spec is an object of
+ * options; read them with `optionString` and `optionInt`, which also accept the
+ * strings the command line sends.
+ *
+ * `work` runs on a worker and should be pure. The master-side functions may read
+ * files the spec names (a job's input), but never write: the master owns the job's
+ * output through `emit`.
  *
  * The functions here wrap each call, so a kind returning the wrong shape fails with
  * a clear `"kind"` error instead of somewhere deep in the scheduler.
@@ -41,6 +47,7 @@
 use json;
 use maps;
 use strings;
+use convert;
 
 import "semver.j";
 
@@ -95,6 +102,18 @@ export def struct Output {
 export def struct Merged {
     acc as json.Value,
     emit as string
+};
+
+/**
+ * What `runLocal` returns.
+ * @field result {json.Value} what `finish` returned
+ * @field output {string} the text the merges emitted, in order
+ * @field tasks {int} how many tasks ran
+ */
+export def struct LocalRun {
+    result as json.Value,
+    output as string,
+    tasks as int
 };
 
 /**
@@ -297,14 +316,15 @@ export func progress(k as Kind, acc as json.Value) {
  * @param spec {json.Value} the job's input
  * @param units {int} size budget per task, 0 for the kind's default
  * @param maxTasks {int} stop planning after this many tasks, 0 for no limit
- * @return {json.Value} what `finish` returns
+ * @return {LocalRun} what `finish` returned, the output text and the task count
  * @example
- * def total as json.Value init kind.runLocal(mykind.kind(), json.decode('{"n": 100}'), 0, 0);
+ * def run as kind.LocalRun init kind.runLocal(pi.define(), json.map({"digits": 96}), 0, 0);
  */
 export func runLocal(k as Kind, spec as json.Value, units as int, maxTasks as int) {
     def b as Begun init begin($k, $spec);
     def acc as json.Value init $b.acc;
     def cursor as json.Value init $b.cursor;
+    def output as list of string;
     def index as int init 0;
     def planning as bool init true;
     while ($planning) {
@@ -317,6 +337,9 @@ export func runLocal(k as Kind, spec as json.Value, units as int, maxTasks as in
             def out as Output init work($k, $payload);
             def m as Merged init merge($k, $acc, $index, $out.result);
             $acc = $m.acc;
+            if ($m.emit != "") {
+                $output[] = $m.emit;
+            }
             $index = $index + 1;
         }
         if ($batch.done or ($maxTasks > 0 and $index >= $maxTasks)) {
@@ -325,13 +348,90 @@ export func runLocal(k as Kind, spec as json.Value, units as int, maxTasks as in
             fail("kind " + $k.name + ": plan returned no tasks and is not done");
         }
     }
-    return finish($k, $acc);
+    return LocalRun{result: finish($k, $acc), output: strings.join($output, ""), tasks: $index};
+}
+
+# --- options --------------------------------------------------------------------
+
+/**
+ * A string option from a job spec. A spec is a JSON object (or null for "no
+ * options"); options given on the command line arrive as strings.
+ * @param spec {json.Value} the spec
+ * @param name {string} the option
+ * @param deflt {string} the value when the option is absent
+ * @return {string} the value
+ * @throws {Error} kind "value" when the spec is not an object or the option not a string
+ */
+export func optionString(spec as json.Value, name as string, deflt as string) {
+    if (not hasOption($spec, $name)) {
+        return $deflt;
+    }
+    def ptr as string init "/" + pointerToken($name);
+    if (json.typeOf($spec, $ptr) != "string") {
+        throw Error{kind: "value", message: "option " + $name + " must be a string"};
+    }
+    return json.asString($spec, $ptr);
+}
+
+/**
+ * An integer option from a job spec: a JSON integer, or a string of decimal digits
+ * with an optional leading `-` (how the command line passes it).
+ * @param spec {json.Value} the spec
+ * @param name {string} the option
+ * @param deflt {int} the value when the option is absent
+ * @return {int} the value
+ * @throws {Error} kind "value" when the spec is not an object or the option not an integer
+ */
+export func optionInt(spec as json.Value, name as string, deflt as int) {
+    if (not hasOption($spec, $name)) {
+        return $deflt;
+    }
+    def ptr as string init "/" + pointerToken($name);
+    def t as string init json.typeOf($spec, $ptr);
+    if ($t == "int") {
+        return json.asInt($spec, $ptr);
+    }
+    if ($t == "string") {
+        def text as string init json.asString($spec, $ptr);
+        def digits as string init $text;
+        if (strings.startsWith($digits, "-")) {
+            $digits = $digits[1..];
+        }
+        if ($digits != "" and len($digits) <= 18 and strings.trimSet($digits, "0123456789") == "") {
+            return toInt($text);
+        }
+    }
+    throw Error{kind: "value", message: "option " + $name + " must be an integer"};
+}
+
+/**
+ * A key as one JSON Pointer reference token: `~` as `~0`, `/` as `~1`.
+ * @param key {string} the key
+ * @return {string} the token
+ */
+export func pointerToken(key as string) {
+    return strings.replace(strings.replace($key, "~", "~0"), "/", "~1");
 }
 
 # --- helpers --------------------------------------------------------------------
 
 func fail(msg as string) {
     throw Error{kind: "kind", message: $msg};
+}
+
+func hasOption(spec as json.Value, name as string) {
+    def t as string init json.typeOf($spec);
+    if ($t == "null") {
+        return false;
+    }
+    if ($t != "map") {
+        throw Error{kind: "value", message: "a job spec must be an object of options"};
+    }
+    return json.has($spec, "/" + pointerToken($name));
+}
+
+func toInt(text as string) {
+    return convert.toInt($text);
 }
 
 func num(n as int) {

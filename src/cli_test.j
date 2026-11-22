@@ -9,6 +9,7 @@
 
 use testing;
 use strings;
+use fs;
 
 # --- helpers: a command line as one string, split on spaces --------------------
 
@@ -206,4 +207,37 @@ func testMainUsageErrors() {
 
 func testMainValidRoleIsNotYetAvailable() {
     testing.assertEqual(main(["distributed", "worker", "-s", "2"]), EXIT_UNAVAILABLE);
+}
+
+# --- local ----------------------------------------------------------------------
+
+func localFrom(line as string) {
+    return localConfig(parseLine("local " + $line));
+}
+
+func testLocalConfig() {
+    def c as LocalConfig init localFrom("pi -o digits=12 -u 6 --max-tasks 2 -O /tmp/x");
+    testing.assertEqual($c.kind, "pi");
+    testing.assertEqual($c.options, {"digits": "12"});
+    testing.assertEqual($c.units, 6);
+    testing.assertEqual($c.maxTasks, 2);
+    testing.assertEqual($c.output, "/tmp/x");
+}
+
+func testLocalConfigRejectsBadInput() {
+    testing.assertThrowsArgs("localFrom", ["nope"], "cli");
+    testing.assertThrowsArgs("localFrom", ["pi -u -1"], "cli");
+    testing.assertThrowsArgs("localFrom", ["pi --max-tasks -2"], "cli");
+}
+
+func testLocalRunWritesOutputFile() {
+    def out as string init fs.makeTempFile("", "pi-", ".txt");
+    defer fs.remove($out);
+    testing.assertEqual(main(["distributed", "local", "pi", "-o", "digits=12", "-O", $out]), 0);
+    testing.assertEqual(fs.readString($out), "243F6A8885A3");
+}
+
+func testLocalRunReportsAFailedJob() {
+    testing.assertEqual(main(["distributed", "local", "wordcount"]), 1);
+    testing.assertEqual(main(["distributed", "local", "pi", "-o", "digits=x"]), 1);
 }

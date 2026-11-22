@@ -16,6 +16,7 @@
 use testing;
 use json;
 use math;
+use strings;
 
 # --- the sum kind ---------------------------------------------------------------
 
@@ -269,25 +270,65 @@ func testMergeEmitsText() {
 # --- the local runner -----------------------------------------------------------
 
 func testRunLocalMatchesTheFormula() {
-    def r as json.Value init runLocal(sumKind(), spec(1000), 0, 0);
-    testing.assertEqual(json.asInt($r), 500500);
+    def r as LocalRun init runLocal(sumKind(), spec(1000), 0, 0);
+    testing.assertEqual(json.asInt($r.result), 500500);
+    testing.assertEqual($r.tasks, 100);
+    testing.assertTrue(strings.startsWith($r.output, "0:55\n1:155\n"));
 }
 
 func testRunLocalResultDoesNotDependOnTaskSize() {
-    def a as json.Value init runLocal(sumKind(), spec(997), 1, 0);
-    def b as json.Value init runLocal(sumKind(), spec(997), 333, 0);
-    testing.assertEqual(json.asInt($a), json.asInt($b));
+    def a as LocalRun init runLocal(sumKind(), spec(997), 1, 0);
+    def b as LocalRun init runLocal(sumKind(), spec(997), 333, 0);
+    testing.assertEqual(json.asInt($a.result), json.asInt($b.result));
 }
 
 func testRunLocalStopsAtMaxTasks() {
     # Ten numbers per task, three tasks: 1..30.
-    testing.assertEqual(json.asInt(runLocal(sumKind(), spec(1000), 0, 3)), 465);
+    testing.assertEqual(json.asInt(runLocal(sumKind(), spec(1000), 0, 3).result), 465);
 }
 
 func testRunLocalEmptyJob() {
-    testing.assertEqual(json.asInt(runLocal(sumKind(), spec(0), 0, 0)), 0);
+    testing.assertEqual(json.asInt(runLocal(sumKind(), spec(0), 0, 0).result), 0);
 }
 
 func testRunLocalRefusesAStuckPlan() {
     testing.assertThrows("runStuck", "kind");
+}
+
+# --- options --------------------------------------------------------------------
+
+func intOption(text as string, name as string) {
+    return optionInt(json.decode($text), $name, -7);
+}
+
+func stringOption(text as string, name as string) {
+    return optionString(json.decode($text), $name, "dflt");
+}
+
+func testOptionIntAcceptsIntsAndDigitStrings() {
+    testing.assertEqual(intOption('{"n": 12}', "n"), 12);
+    testing.assertEqual(intOption('{"n": "12"}', "n"), 12);
+    testing.assertEqual(intOption('{"n": "-3"}', "n"), -3);
+    testing.assertEqual(intOption('{}', "n"), -7);
+    testing.assertEqual(intOption('null', "n"), -7);
+}
+
+func testOptionIntRejectsOtherValues() {
+    testing.assertThrowsArgs("intOption", ['{"n": "1e3"}', "n"], "value");
+    testing.assertThrowsArgs("intOption", ['{"n": ""}', "n"], "value");
+    testing.assertThrowsArgs("intOption", ['{"n": "-"}', "n"], "value");
+    testing.assertThrowsArgs("intOption", ['{"n": 1.5}', "n"], "value");
+    testing.assertThrowsArgs("intOption", ['{"n": "9999999999999999999"}', "n"], "value");
+    testing.assertThrowsArgs("intOption", ['[1]', "n"], "value");
+}
+
+func testOptionString() {
+    testing.assertEqual(stringOption('{"in": "a.txt"}', "in"), "a.txt");
+    testing.assertEqual(stringOption('{}', "in"), "dflt");
+    testing.assertThrowsArgs("stringOption", ['{"in": 3}', "in"], "value");
+}
+
+func testOptionNamesAreEscaped() {
+    testing.assertEqual(pointerToken("a/b~c"), "a~1b~0c");
+    testing.assertEqual(stringOption('{"a/b": "x"}', "a/b"), "x");
 }

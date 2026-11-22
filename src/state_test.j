@@ -377,7 +377,7 @@ func testRunMatchesTheLocalRunner() {
     $s = runToEnd($s, "n1", 10);
     testing.assertEqual(
         json.asInt(job($s, "j1").result),
-        json.asInt(kind.runLocal(sumKind(), spec(997), 0, 0)));
+        json.asInt(kind.runLocal(sumKind(), spec(997), 0, 0).result));
     testing.assertEqual(json.asInt(job($s, "j2").result), 55);
     def c as Counts init counts($s);
     testing.assertEqual($c.jobsFinished, 2);

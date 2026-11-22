@@ -8,6 +8,7 @@
  *     distributed master  [options]          run the scheduler and its terminal UI
  *     distributed worker  [options]          serve task queues for a master
  *     distributed submit  KIND [options]     add a job to a running master
+ *     distributed local   KIND [options]     run a job in this process, no network
  *
  * This module turns `argv` into one validated configuration struct per role
  * (`MasterConfig`, `WorkerConfig`, `SubmitConfig`) and hands it to the role. Parsing
@@ -24,14 +25,19 @@
  * @license LGPL-3.0-only
  */
 
+use fs;
 use io;
 use os;
+use json;
+use math;
 use maps;
 use strings;
 use convert;
 
 import "args.j";
 import "./release.j" as release;
+import "./kind.j" as kind;
+import "./kinds.j" as kinds;
 
 /**
  * The master's default TCP port for workers and `submit`.
@@ -147,6 +153,22 @@ export def struct SubmitConfig {
     token as string
 };
 
+/**
+ * A job run in this process (`distributed local`).
+ * @field kind {string} the job kind
+ * @field options {map of string to string} the kind's options, from `--option key=value`
+ * @field units {int} size budget per task, 0 for the kind's default
+ * @field maxTasks {int} stop after this many tasks, 0 for no limit
+ * @field output {string} file for the job's output text; "" prints it to stdout
+ */
+export def struct LocalConfig {
+    kind as string,
+    options as map of string to string,
+    units as int,
+    maxTasks as int,
+    output as string
+};
+
 # --- the parser ---------------------------------------------------------------
 
 /**
@@ -161,6 +183,7 @@ export func parser() {
     $p = args.command($p, "master", "run the scheduler and its terminal UI", masterParser());
     $p = args.command($p, "worker", "serve task queues for a master", workerParser());
     $p = args.command($p, "submit", "add a job to a running master", submitParser());
+    $p = args.command($p, "local", "run a job in this process, no network", localParser());
     return $p;
 }
 
@@ -220,6 +243,18 @@ func submitParser() {
     return $p;
 }
 
+func localParser() {
+    def p as args.Parser init args.parser(
+        release.NAME + " local",
+        "run a job in this process, no network");
+    $p = args.positional($p, "kind", "job kind");
+    $p = args.listFlag($p, "option", "o", "kind option key=value (repeatable)");
+    $p = args.intFlag($p, "units", "u", 0, "work units per task (0: the kind's default)");
+    $p = args.intFlag($p, "max-tasks", "", 0, "stop after this many tasks (0: no limit)");
+    $p = args.flag($p, "output", "O", "", "write the job's output text to this file");
+    return $p;
+}
+
 # --- from a parse result to a configuration -----------------------------------
 
 /**
@@ -272,19 +307,70 @@ export func workerConfig(r as args.Result, envToken as string) {
  * @throws {Error} kind "cli" for a bad kind, priority, option or address
  */
 export func submitConfig(r as args.Result, envToken as string) {
-    def kind as string init args.asString($r, "kind");
-    if (not isName($kind)) {
-        fail("kind \"" + $kind +
-            "\" must be a lowercase letter followed by lowercase letters or digits");
+    def kindName as string init args.asString($r, "kind");
+    if (not kind.isName($kindName)) {
+        fail("kind \"" + $kindName + "\" is not a kind name: a lowercase letter, then " +
+            "lowercase letters or digits");
     }
     return SubmitConfig{
-        kind: $kind,
+        kind: $kindName,
         priority: checkRange("--priority", args.asInt($r, "priority"), MIN_PRIORITY, MAX_PRIORITY),
         options: optionMap(args.asList($r, "option")),
         master: masterAddress(args.asString($r, "master")),
         discoveryPort: checkPort("--discovery-port", args.asInt($r, "discovery-port"), false),
         token: pickToken($r, $envToken)
     };
+}
+
+/**
+ * A local run from a parse of `distributed local KIND ...`.
+ * @param r {args.Result} the parse result of the `local` subcommand
+ * @return {LocalConfig} the validated configuration
+ * @throws {Error} kind "cli" for an unknown kind, a bad option or a negative count
+ */
+export func localConfig(r as args.Result) {
+    def kindName as string init args.asString($r, "kind");
+    if (not maps.has(kinds.registry(), $kindName)) {
+        fail("unknown kind \"" + $kindName + "\"; this build has: " +
+            strings.join(maps.keys(kinds.registry()), ", "));
+    }
+    return LocalConfig{
+        kind: $kindName,
+        options: optionMap(args.asList($r, "option")),
+        units: checkRange("--units", args.asInt($r, "units"), 0, math.MAX_INT),
+        maxTasks: checkRange("--max-tasks", args.asInt($r, "max-tasks"), 0, math.MAX_INT),
+        output: args.asString($r, "output")
+    };
+}
+
+/**
+ * Run a job in this process and print its result as JSON. The job's output text
+ * goes to the `--output` file, or to stdout before the result.
+ * @param c {LocalConfig} what to run
+ * @return {int} the exit status: 0, or 1 when the job failed
+ */
+export func runLocal(c as LocalConfig) {
+    def run as kind.LocalRun;
+    try {
+        $run = kind.runLocal(
+            kinds.registry()[$c.kind],
+            json.map($c.options),
+            $c.units,
+            $c.maxTasks);
+    } catch (e) {
+        if ($e.kind == "cancelled") {
+            throw $e;
+        }
+        io.eprintf("%s local %s: %s: %s\n", release.NAME, $c.kind, $e.kind, $e.message);
+        return 1;
+    }
+    if ($c.output != "") {
+        fs.writeString($c.output, $run.output);
+    } elseif ($run.output != "") {
+        io.printf("%s\n", $run.output);
+    }
+    io.printf("%s\n", json.encodePretty($run.result));
+    return 0;
 }
 
 /**
@@ -378,6 +464,7 @@ export func main(argv as list of string) {
             when "master" { masterConfig($r, $envToken); }
             when "worker" { workerConfig($r, $envToken); }
             when "submit" { submitConfig($r, $envToken); }
+            when "local" { return runLocal(localConfig($r)); }
         }
     } catch (e) {
         if ($e.kind != "cli" and $e.kind != "args") {
@@ -430,16 +517,6 @@ func pickToken(r as args.Result, envToken as string) {
     return $envToken;
 }
 
-func isName(s as string) {
-    if ($s == "" or len($s) > 64) {
-        return false;
-    }
-    if (strings.trimSet($s[..1], "abcdefghijklmnopqrstuvwxyz") != "") {
-        return false;
-    }
-    return strings.trimSet($s, "abcdefghijklmnopqrstuvwxyz0123456789") == "";
-}
-
 func queueList(text as string) {
     def out as list of string;
     if (strings.trim($text) == "") {
@@ -447,7 +524,7 @@ func queueList(text as string) {
     }
     for (def part in strings.split($text, ",")) {
         def q as string init strings.trim($part);
-        if (not isName($q)) {
+        if (not kind.isName($q)) {
             fail("--queues: \"" + $q + "\" is not a queue name");
         }
         for (def seen in $out) {
