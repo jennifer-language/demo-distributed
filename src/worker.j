@@ -26,6 +26,10 @@
  * stop and the worker finds the master again and registers anew (a restarted
  * master gives it a new node id). A master that refuses the worker (wrong token or
  * protocol, none of its kinds served) ends it with status 1.
+ *
+ * **exec.** The `exec` kind runs programs, and only from the directory given with
+ * `--exec-dir` (set for the process as `exec.EXEC_DIR_ENV`); a worker without one
+ * does not serve `exec`.
  * @module worker
  * @author mplx <jennifer@mplx.dev>
  * @license LGPL-3.0-only
@@ -36,6 +40,7 @@ use os;
 use net;
 use json;
 use maps;
+use lists;
 use task;
 use time;
 use strings;
@@ -43,6 +48,7 @@ use strings;
 import "log.j";
 import "./kind.j" as kind;
 import "./kinds.j" as kinds;
+import "./kinds/exec.j" as execkind;
 import "./proto.j" as proto;
 import "./wire.j" as wire;
 import "./beacon.j" as beacon;
@@ -84,19 +90,29 @@ export func run(
     c as config.WorkerConfig,
     kindsByName as map of string to kind.Kind,
     lg as log.Logger) {
-    def refs as list of string;
-    def names as list of string init $c.queues;
-    if (len($names) == 0) {
-        $names = maps.keys($kindsByName);
-    }
-    for (def q in $names) {
-        if (not maps.has($kindsByName, $q)) {
-            log.error(
-                $lg,
-                "this worker has no kind " + $q,
-                {"kinds": strings.join(maps.keys($kindsByName), ",")});
+    if ($c.execDir != "") {
+        if (not fs.isDir($c.execDir)) {
+            log.error($lg, "the exec directory does not exist", {"dir": $c.execDir});
             return 2;
         }
+        os.setEnv(execkind.EXEC_DIR_ENV, fs.realpath($c.execDir));
+    }
+    def names as list of string;
+    def problem as string init "";
+    try {
+        $names = servedKinds($c.queues, maps.keys($kindsByName), execkind.execDir() != "");
+    } catch (e) {
+        if ($e.kind != "cli") {
+            throw $e;
+        }
+        $problem = $e.message;
+    }
+    if ($problem != "") {
+        log.error($lg, $problem, {"kinds": strings.join(maps.keys($kindsByName), ",")});
+        return 2;
+    }
+    def refs as list of string;
+    for (def q in $names) {
         $refs[] = kind.ref($kindsByName[$q]);
     }
     def slots as int init $c.slots;
@@ -131,6 +147,37 @@ export func run(
             return 0;
         }
     }
+}
+
+/**
+ * The kinds a worker serves: the ones asked for (`--queues`), or every kind it has;
+ * `exec` only with an exec directory to run programs from.
+ * @param requested {list of string} the kinds asked for, empty for all
+ * @param available {list of string} the kinds this build has
+ * @param canExec {bool} whether there is an exec directory
+ * @return {list of string} the kinds to serve
+ * @throws {Error} kind "cli" for a kind this build lacks, or exec without a directory
+ */
+export func servedKinds(requested as list of string, available as list of string, canExec as bool) {
+    def out as list of string;
+    if (len($requested) == 0) {
+        for (def k in $available) {
+            if ($k != "exec" or $canExec) {
+                $out[] = $k;
+            }
+        }
+        return $out;
+    }
+    for (def q in $requested) {
+        if (not lists.contains($available, $q)) {
+            throw Error{kind: "cli", message: "this worker has no kind " + $q};
+        }
+        if ($q == "exec" and not $canExec) {
+            throw Error{kind: "cli", message: "serving exec needs an exec directory (--exec-dir)"};
+        }
+        $out[] = $q;
+    }
+    return $out;
 }
 
 # --- the control connection -----------------------------------------------------

@@ -6,7 +6,7 @@ license = "LGPL-3.0-only"
 authors = ["mplx <jennifer@mplx.dev>"]
 keywords = ["distributed", "scheduler", "cluster", "demo", "framework"]
 bin = "bin/distributed"
-capabilities = ["net"]
+capabilities = ["net", "exec"]
 
 [package.urls]
 deck = "https://raw.githubusercontent.com/jennifer-language/demo-distributed/main/deck.toml"

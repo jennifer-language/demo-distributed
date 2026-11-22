@@ -154,6 +154,7 @@ export def struct Master {
 export func main(c as config.MasterConfig) {
     def limits as state.Limits init state.defaults();
     $limits.taskMs = $c.taskMs;
+    $limits.agingMs = $c.agingS * 1000;
     def screenOn as bool init not $c.headless and os.isTerminal("stdout") and
         os.isTerminal("stdin");
     # With the screen up, log lines would scribble over it: they go to a file.

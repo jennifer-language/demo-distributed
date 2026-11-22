@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
 # pragma-jennifer-version: >=0.28.0
 # pragma-jennifer-capability: net
+# pragma-jennifer-capability: exec
 #
 # distributed - a master, its workers, and job submission, in one command. A thin
 # launcher over the `cli` module, which holds the logic and its tests:

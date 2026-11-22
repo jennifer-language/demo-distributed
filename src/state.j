@@ -328,7 +328,8 @@ export def struct State {
 /**
  * The default tunables.
  * @return {Limits} heartbeat 2 s, lease 10 s, node timeout 10 s, 3 attempts, one
- *     priority level per minute of waiting, window 2 per slot (at least 2), 2 s tasks
+ *     priority level per ten minutes of waiting, window 2 per slot (at least 2), 2 s
+ *     tasks
  */
 export func defaults() {
     return Limits{
@@ -336,7 +337,7 @@ export func defaults() {
         leaseMs: 10000,
         nodeTimeoutMs: 10000,
         maxAttempts: 3,
-        agingMs: 60000,
+        agingMs: 600000,
         minWindow: 2,
         windowPerSlot: 2,
         taskMs: 2000,

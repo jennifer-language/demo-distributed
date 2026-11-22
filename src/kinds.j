@@ -17,6 +17,7 @@
 import "./kind.j" as kind;
 import "./kinds/pi.j" as pi;
 import "./kinds/sleep.j" as sleep;
+import "./kinds/exec.j" as exec;
 import "./kinds/wordcount.j" as wordcount;
 
 /**
@@ -24,7 +25,7 @@ import "./kinds/wordcount.j" as wordcount;
  * @return {list of kind.Kind} the kinds
  */
 export func all() {
-    return [wordcount.define(), pi.define(), sleep.define()];
+    return [wordcount.define(), pi.define(), sleep.define(), exec.define()];
 }
 
 /**

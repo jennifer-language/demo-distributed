@@ -212,7 +212,10 @@ export func draw(
         $spans[] = screen.Span{
             x: 0,
             y: $y,
-            text: pointer($sel) + jobRow($j, noteFor($notes, $j)),
+            text: pointer($sel) + jobRow(
+                $j,
+                priorityText($s, $j, $info.nowMs),
+                noteFor($notes, $j)),
             color: jobColor($j.status)
         };
         $y = $y + 1;
@@ -481,17 +484,30 @@ func jobHeader() {
         "PROGRESS");
 }
 
-func jobRow(j as state.Job, note as string) {
+# A job's priority as shown: the priority, and the levels aging has added while the
+# job is open ("0+1": priority 0, served as 1).
+func priorityText(s as state.State, j as state.Job, nowMs as int) {
+    if (not state.isOpen($j)) {
+        return "{$j.priority}";
+    }
+    def gained as int init state.level($s, $j.id, $nowMs) - $j.priority;
+    if ($gained == 0) {
+        return "{$j.priority}";
+    }
+    return "{$j.priority}+{$gained}";
+}
+
+func jobRow(j as state.Job, prio as string, note as string) {
     def tasks as string init "{$j.done}/{$j.planned}";
     if (not $j.planDone and state.isOpen($j)) {
         $tasks = $tasks + "+";
     }
     return io.sprintf(
-        "%s|pad=6|align=left%s|pad=11|align=left%d|pad=5  " +
+        "%s|pad=6|align=left%s|pad=11|align=left%s|pad=5|align=right  " +
             "%s|pad=9|align=left%s|pad=13|align=left%s",
         $j.id,
         $j.kind,
-        $j.priority,
+        $prio,
         statusText($j.status),
         $tasks,
         $note);

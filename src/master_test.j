@@ -42,6 +42,7 @@ func masterConfig(dir as string, token as string) {
         exitWhenDone: false,
         persistMs: 50,
         taskMs: 2000,
+        agingS: 600,
         token: $token
     };
 }
@@ -60,7 +61,8 @@ func workerConfig(address as string, slots as int, token as string) {
         name: "test",
         discoveryPort: 1,
         token: $token,
-        verbose: 0
+        verbose: 0,
+        execDir: ""
     };
 }
 

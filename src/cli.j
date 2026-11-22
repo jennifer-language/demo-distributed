@@ -92,6 +92,12 @@ func masterParser() {
         config.DEFAULT_PERSIST_MS,
         "most milliseconds between two state saves");
     $p = args.intFlag($p, "task-ms", "", config.DEFAULT_TASK_MS, "target milliseconds per task");
+    $p = args.intFlag(
+        $p,
+        "aging",
+        "",
+        config.DEFAULT_AGING_S,
+        "seconds of waiting per priority level gained (0: none)");
     $p = args.flag($p, "token", "", "", "shared secret (default: $" + config.TOKEN_ENV + ")");
     return $p;
 }
@@ -104,6 +110,12 @@ func workerParser() {
     $p = args.intFlag($p, "slots", "s", 0, "tasks run at once (0: one per CPU)");
     $p = args.flag($p, "queues", "q", "", "comma-separated queues to serve (default: all)");
     $p = args.flag($p, "name", "n", "", "node name (default: host name)");
+    $p = args.flag(
+        $p,
+        "exec-dir",
+        "",
+        "",
+        "directory the exec kind may run programs from (default: none, no exec)");
     $p = args.countFlag(
         $p,
         "verbose",
@@ -177,6 +189,7 @@ export func masterConfig(r as args.Result, envToken as string) {
         exitWhenDone: args.asBool($r, "exit-when-done"),
         persistMs: checkRange("--persist-ms", args.asInt($r, "persist-ms"), 10, 60000),
         taskMs: checkRange("--task-ms", args.asInt($r, "task-ms"), 10, 600000),
+        agingS: checkRange("--aging", args.asInt($r, "aging"), 0, 31_536_000),
         token: pickToken($r, $envToken)
     };
 }
@@ -196,7 +209,8 @@ export func workerConfig(r as args.Result, envToken as string) {
         name: args.asString($r, "name"),
         discoveryPort: checkPort("--discovery-port", args.asInt($r, "discovery-port"), false),
         token: pickToken($r, $envToken),
-        verbose: args.count($r, "verbose")
+        verbose: args.count($r, "verbose"),
+        execDir: args.asString($r, "exec-dir")
     };
 }
 

@@ -258,3 +258,14 @@ func testWorkerVerbosity() {
     testing.assertEqual(workerFrom("-vvv").verbose, 3);
     testing.assertEqual(workerFrom("-v --verbose").verbose, 2);
 }
+
+func testMasterAging() {
+    testing.assertEqual(masterFrom("").agingS, config.DEFAULT_AGING_S);
+    testing.assertEqual(masterFrom("--aging 0").agingS, 0);
+    testing.assertThrowsArgs("masterFrom", ["--aging -1"], "cli");
+}
+
+func testWorkerExecDir() {
+    testing.assertEqual(workerFrom("").execDir, "");
+    testing.assertEqual(workerFrom("--exec-dir /srv/jobs").execDir, "/srv/jobs");
+}

@@ -1,0 +1,95 @@
+# Storage
+
+The master keeps its state in memory and records it in a **store**
+(`src/store.j`). Two backends are declared:
+
+| Backend | State | Job files |
+|---|---|---|
+| `Flat` (in use) | `state.json` in the data directory, written through `flatdb` | files under `jobs/` |
+| `Redis` | declared, not written: every operation throws `"store"` | |
+
+## What is kept
+
+```
+<data>/state.json             the latest snapshot
+<data>/jobs/<id>/input/       files uploaded with the job (submit -f)
+<data>/jobs/<id>/output.txt   output text the job's merges emitted, in order
+<data>/jobs/<id>/result.json  the job's result, once finished
+```
+
+The **snapshot** is one JSON document (`state.snapshot`):
+
+```
+{"format": 1, "savedMs": ..., "state": {
+    "format": 1, "nextJob": 7, "nextNode": 3, "retries": 2,
+    "jobs":  [ every job: id, kind, priority, spec, status, cursor, counters,
+               acc (the kind's accumulator), outputBytes, result, error, times ],
+    "tasks": [ the open tasks: id, job, index, payload, status, attempts, ... ],
+    "nodes": [ the nodes, for the record ],
+    "stats": { per kind: tasks, units, compute and overhead ms, units per ms, largest }
+}}
+```
+
+Large data stays out of it: inputs, outputs and results are files. The snapshot
+holds each job's accumulator, though, so a kind with a large one (`wordcount`: its
+word counts) makes larger snapshots; about 160 KB for the whole demo text, saved in a
+few milliseconds.
+
+## When it is written
+
+The master saves when something changed, at most every `--persist-ms` (500 ms), and
+once more when it stops; always in this order:
+
+```jennifer
+$s = store.flush($b, $s);                         # pending output and results to the files
+$b = store.save($b, state.snapshot($s), $now);    # then the snapshot
+```
+
+`flush` appends each job's pending output (what its merges emitted since the last
+flush) to `output.txt` and records the bytes written in the job (`outputBytes`); it
+writes `result.json` for jobs that finished. `save` replaces `state.json` atomically
+(written beside it, then renamed).
+
+`flatdb` also refuses to save over a `state.json` that changed since it was read, so
+a second master started on the same data directory stops at its first save instead
+of overwriting the first one's records.
+
+## After a crash
+
+`store.recover` loads the snapshot and restores the state (`state.restore`):
+
+- tasks that were leased go back to their queues (the lease counts as an attempt);
+- nodes are kept for the record but gone; workers register again, under new ids;
+- an open job of a kind this build does not have fails, saying so;
+- each job's `output.txt` is cut back to the `outputBytes` the snapshot recorded.
+
+The last point is what keeps output exact. A crash between `flush` and `save` leaves
+output in the file that the snapshot does not know about; the tasks that produced it
+are still open in the snapshot and run again, and their output is written again.
+Cutting the file back first means it is written once. The smoke test kills the master
+mid-job and checks the digits it ends with against a run in one process.
+
+## Adding a backend
+
+A backend is a variant of the `Backend` enum; every operation is a `match` over it.
+To add one:
+
+1. Add a variant with what the backend needs to keep (a connection, an address).
+   Backends are values; one that changes as it is used (the flat one carries the
+   state file's version) is threaded: `$b = store.save($b, ...)`.
+2. Add a constructor beside `flat` and `redis`.
+3. Fill in an arm in each operation: `describe`, `load`, `save`, `appendOutput`,
+   `readOutput`, `outputSize`, `truncateOutput`, `writeResult`, `hasResult`,
+   `readResult`, `inputDir`. Throw `Error{kind: "store"}` for anything that fails.
+   `inputDir` returns a local directory in every backend: kinds read their inputs
+   from files on the master.
+4. Add it to `backendNames` / `newBackend` in `src/store_test.j`: the backend
+   checks there (first start, snapshot round trip, output append and truncation,
+   results, job ids that try to escape, flush, crash recovery, a second writer) then
+   run against it too.
+5. Choose it in `master.run`, which opens the flat backend today.
+
+For Redis, a natural mapping: the snapshot as one key (`SET`, replaced whole),
+`appendOutput` as `APPEND`, `outputSize` as `STRLEN`, `truncateOutput` as `GETRANGE`
+plus `SET`, results as keys, and a lock key (`SET NX` with an expiry) in place of
+flatdb's single-writer check.

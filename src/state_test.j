@@ -864,17 +864,27 @@ func testRaisedJobGoesFirstAtOnce() {
 }
 
 func testAgingCountsFromSubmission() {
-    # One level per minute: j1 (priority 0) waited three minutes longer than j2
-    # (priority 2), so it is served first though it had no tasks planned.
+    # One level per ten minutes: j2 (priority 0) waited thirty minutes longer than j3
+    # (priority 2), so it is served first.
     def s as State init fresh();
     $s = register($s, "w1", refs(), 1, 0);
     $s = submit($s, "sum", 2, spec(1000), 0);
     $s = cancel($s, "j1", 0);
     $s = submit($s, "sum", 0, spec(1000), 0);
-    $s = submit($s, "sum", 2, spec(1000), 180001);
-    testing.assertEqual(level($s, "j2", 180001), 3);
-    testing.assertEqual(level($s, "j3", 180001), 2);
-    testing.assertEqual(pick($s, "n1", 180001), "j2.0");
+    def later as int init 30 * 60000 + 1;
+    $s = submit($s, "sum", 2, spec(1000), $later);
+    testing.assertEqual(level($s, "j2", $later), 3);
+    testing.assertEqual(level($s, "j3", $later), 2);
+    testing.assertEqual(pick($s, "n1", $later), "j2.0");
+}
+
+func testPriorityWinsWithinTheAgingStep() {
+    # Nine minutes of waiting is no level yet: the fresh priority 1 job goes first.
+    def s as State init fresh();
+    $s = register($s, "w1", refs(), 1, 0);
+    $s = submit($s, "sum", 0, spec(1000), 0);
+    $s = submit($s, "sum", 1, spec(1000), 9 * 60000);
+    testing.assertEqual(pick($s, "n1", 9 * 60000), "j2.0");
 }
 
 func testClosedTasksAreCompactedAway() {

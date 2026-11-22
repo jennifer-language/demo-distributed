@@ -6,7 +6,8 @@
 # discovery, and jobs submitted from the command line, checked against the same jobs
 # run in one process (`distributed local`). In order:
 #
-#   0. sleep tasks shared by the workers' slots
+#   0. sleep tasks shared by the workers' slots, and exec running a script from the
+#      workers' exec directory
 #   1. wordcount over the World English Bible (uploaded with the job) on two workers
 #   2. pi, with one worker killed (SIGKILL) in the middle: nothing lost, nothing twice
 #   3. a worker drained with SIGINT: finishes what it holds, exits 0
@@ -112,12 +113,16 @@ start_master() {
 }
 
 start_worker() {
-    spawn "$1" worker --discovery-port "$dport" -s "$2" -n "$1"
+    spawn "$1" worker --discovery-port "$dport" -s "$2" -n "$1" --exec-dir "$tmp/bin"
     eval "$1=$last"
     wait_for 15 logged "$1" "joined" || fail "worker $1 did not join"
 }
 
 say "interpreter: $("$jennifer" version), ports $port/$dport"
+# The exec kind's directory: one script, printing its task index.
+mkdir -p "$tmp/bin"
+printf '#!/bin/sh\necho "run $1 of $2: $3"\n' >"$tmp/bin/hello.sh"
+chmod 755 "$tmp/bin/hello.sh"
 start_master
 start_worker w1 2
 start_worker w2 2
@@ -127,6 +132,16 @@ say "sleep: 8 tasks of 500 ms on 4 slots"
 dist submit sleep -m "127.0.0.1:$port" -o ms=500 -o tasks=8 -w >"$tmp/sleep.out" 2>>"$tmp/submit.log" || fail "submit sleep"
 grep -q '"sleptMs": 4000' "$tmp/sleep.out" || fail "sleep: unexpected result"
 echo "   8 tasks, 4000 ms slept in all"
+
+# --- 0b. exec: a script from the workers' exec directory -----------------------------
+say "exec: hello.sh, 4 runs"
+dist submit exec -m "127.0.0.1:$port" -o script=hello.sh -o tasks=4 -o args=hi -w >"$tmp/exec.out" 2>>"$tmp/submit.log" ||
+    fail "submit exec"
+id=$(head -n1 "$tmp/exec.out")
+printf 'run 0 of 4: hi\nrun 1 of 4: hi\nrun 2 of 4: hi\nrun 3 of 4: hi\n' >"$tmp/exec.ref"
+wait_for 5 size_is "$tmp/var/jobs/$id/output.txt" "$(wc -c <"$tmp/exec.ref")" || fail "exec output incomplete"
+cmp -s "$tmp/var/jobs/$id/output.txt" "$tmp/exec.ref" || fail "exec: unexpected output"
+echo "   4 runs, their output in task order"
 
 # --- 1. wordcount over the corpus --------------------------------------------------
 say "wordcount over data/web.txt.gz"

@@ -94,3 +94,15 @@ func testShorten() {
     def long as string init strings.replicate("x", SHOW_CHARS + 5);
     testing.assertEqual(len(shorten($long)), SHOW_CHARS + 3);
 }
+
+func served(requested as list of string, canExec as bool) {
+    return servedKinds($requested, ["wordcount", "pi", "sleep", "exec"], $canExec);
+}
+
+func testExecIsServedOnlyWithAnExecDirectory() {
+    testing.assertEqual(served([], false), ["wordcount", "pi", "sleep"]);
+    testing.assertEqual(served([], true), ["wordcount", "pi", "sleep", "exec"]);
+    testing.assertEqual(served(["exec"], true), ["exec"]);
+    testing.assertThrowsArgs("served", [["exec"], false], "cli");
+    testing.assertThrowsArgs("served", [["nope"], true], "cli");
+}

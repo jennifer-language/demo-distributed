@@ -225,3 +225,17 @@ func testClearAsksFirst() {
     testing.assertEqual($st.ui.message, "clear ended jobs and gone nodes? y/n");
     testing.assertEqual(onKey($st.ui, ch("y"), sample()).action.verb, "clear");
 }
+
+func testAgedPriorityIsShown() {
+    # One level per ten minutes: after 25 minutes a priority 2 job is served as 4.
+    def s as state.State init state.create(state.defaults(), kinds.registry());
+    $s = state.submit($s, "pi", 2, json.map({"digits": 6}), 0);
+    def at as Info init info();
+    $at.nowMs = 25 * 60000;
+    testing.assertContains(
+        frameText(draw($s, initial(), $at, {}, 20, 100)),
+        "> j1    pi           2+2  Queued");
+    testing.assertContains(
+        frameText(draw($s, initial(), info(), {}, 20, 100)),
+        "> j1    pi             2  Queued");
+}

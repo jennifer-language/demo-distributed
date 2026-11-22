@@ -38,6 +38,12 @@ export def const DEFAULT_PERSIST_MS as int init 500;
 export def const DEFAULT_TASK_MS as int init 2000;
 
 /**
+ * The default seconds of waiting per priority level a job gains (aging): ten minutes,
+ * so waiting lifts a low priority over time without blurring the levels.
+ */
+export def const DEFAULT_AGING_S as int init 600;
+
+/**
  * The most slots one worker may run.
  */
 export def const MAX_SLOTS as int init 1024;
@@ -66,6 +72,7 @@ export def const TOKEN_ENV as string init "DISTRIBUTED_TOKEN";
  * @field exitWhenDone {bool} stop once no job is queued or running
  * @field persistMs {int} upper bound between two state saves, milliseconds
  * @field taskMs {int} target duration of one task, milliseconds
+ * @field agingS {int} seconds of waiting per priority level a job gains; 0 is no aging
  * @field token {string} shared secret workers must prove; "" for none
  */
 export def struct MasterConfig {
@@ -76,6 +83,7 @@ export def struct MasterConfig {
     exitWhenDone as bool,
     persistMs as int,
     taskMs as int,
+    agingS as int,
     token as string
 };
 
@@ -89,6 +97,8 @@ export def struct MasterConfig {
  * @field token {string} shared secret; "" for none
  * @field verbose {int} what to log about tasks: 0 nothing, 1 each task received,
  *     2 also each task finished, 3 also payloads and results (shortened)
+ * @field execDir {string} the only directory the `exec` kind runs programs from;
+ *     "" for none (the worker then does not serve `exec`)
  */
 export def struct WorkerConfig {
     master as string,
@@ -97,7 +107,8 @@ export def struct WorkerConfig {
     name as string,
     discoveryPort as int,
     token as string,
-    verbose as int
+    verbose as int,
+    execDir as string
 };
 
 /**
