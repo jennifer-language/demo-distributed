@@ -153,7 +153,9 @@ keys (screen) ---- as events to its own inbox ------------------------->|  lease
 ```
 
 A connection task reads a request from its socket, sends the actor an `Event`
-carrying a reply channel, and writes the answer back. Commands for a worker (pause,
+carrying a reply channel, and writes the answer back. A reply channel has room for
+its one answer, so the actor never waits on a connection, however slow the peer; a
+write the peer does not take within 30 s ends that connection. Commands for a worker (pause,
 drain, leave) are answered on its next heartbeat. The terminal screen runs inside
 the actor's loop, so the state is never copied to another task; the terminal is
 restored however the loop ends, an error included.

@@ -26,8 +26,12 @@
  * the target duration), extended to the end of the line; `DEFAULT_SLICE` before a
  * measurement. A slice is cut at most `MAX_SLICE / 2` wide, so its extension to the
  * line's end fits under `MAX_SLICE` for any line up to half of it; a slice that
- * finds no line end within `MAX_SLICE` is an error. The file must not change while
- * the job runs: planning checks its size each time.
+ * finds no line end within `MAX_SLICE` is an error. A plan call seeks to the
+ * cursor's offset and reads only what its slices need, so its cost does not grow
+ * with the offset, memory stays bounded and the file may exceed `fs.readBytes`'s
+ * whole-file cap.
+ * The file must not change while the job runs: each plan call compares its size and
+ * modification time with those `begin` recorded.
  * @module wordcount
  * @author mplx <jennifer@mplx.dev>
  * @license LGPL-3.0-only
@@ -169,8 +173,9 @@ func begin(spec as json.Value) {
     if (not fs.exists($input)) {
         throw Error{kind: "value", message: "wordcount: input " + $input + " does not exist"};
     }
-    def size as int init fs.stat($input).size;
-    if ($size < 0) {
+    def st as fs.Stat init fs.stat($input);
+    def size as int init $st.size;
+    if ($size < 0 or $st.isDir) {
         throw Error{kind: "value", message: "wordcount: input " + $input + " is a directory"};
     }
     def acc as json.Value init json.map({
@@ -182,7 +187,7 @@ func begin(spec as json.Value) {
     });
     $acc = writeCounts($acc, {});
     $acc = json.set($acc, "/pending", json.list());
-    def cursor as json.Value init json.map({"offset": 0, "size": $size});
+    def cursor as json.Value init json.map({"offset": 0, "size": $size, "mtime": $st.mtimeNanos});
     $cursor = json.set($cursor, "/input", $input);
     return kind.Begun{acc: $acc, cursor: $cursor};
 }
@@ -191,29 +196,35 @@ func plan(spec as json.Value, cursor as json.Value, units as int) {
     def input as string init json.asString($cursor, "/input");
     def size as int init json.asInt($cursor, "/size");
     def offset as int init json.asInt($cursor, "/offset");
+    def mtime as int init json.asInt($cursor, "/mtime");
     def payloads as list of json.Value;
     if ($offset < $size) {
-        def data as bytes init fs.readBytes($input);
-        if (len($data) != $size) {
-            throw Error{
-                kind: "value",
-                message: "wordcount: input " + $input + " changed while the job ran"
-            };
-        }
+        unchanged($input, $size, $mtime);
         def width as int init DEFAULT_SLICE;
         if ($units > 0) {
             $width = math.min(MAX_SLICE // 2, $units);
         }
         def newline as bytes init encoding.encode("utf-8", "\n");
+        def f as fs.File init fs.open($input, "read");
+        defer fs.close($f);
+        fs.seek($f, $offset);
+        # `ahead` holds the file's bytes from `offset` on, at least what a slice may
+        # span (MAX_SLICE) or up to the end.
+        def ahead as bytes;
         while (len($payloads) < BATCH and $offset < $size) {
-            def end as int init sliceEnd($data, $newline, $offset, $width);
+            def want as int init math.min($size - $offset, MAX_SLICE);
+            if (len($ahead) < $want) {
+                $ahead = binary.concat($ahead, readFully($f, $input, $want - len($ahead)));
+            }
+            def end as int init sliceEnd($ahead, $newline, $width, $offset, $size);
             def p as json.Value init json.map();
-            $p = json.set($p, "/text", encoding.decode("utf-8", $data[$offset..$end]));
+            $p = json.set($p, "/text", encoding.decode("utf-8", $ahead[..$end]));
             $payloads[] = $p;
-            $offset = $end;
+            $ahead = $ahead[$end..];
+            $offset = $offset + $end;
         }
     }
-    def next as json.Value init json.map({"offset": $offset, "size": $size});
+    def next as json.Value init json.map({"offset": $offset, "size": $size, "mtime": $mtime});
     $next = json.set($next, "/input", $input);
     return kind.Batch{payloads: $payloads, cursor: $next, done: $offset >= $size};
 }
@@ -306,26 +317,54 @@ func progress(acc as json.Value) {
 
 # --- helpers --------------------------------------------------------------------
 
-# Where a slice starting at `offset` ends: `width` bytes on, then on to just past the
-# end of that line, or the end of the data.
-func sliceEnd(data as bytes, newline as bytes, offset as int, width as int) {
-    def size as int init len($data);
-    def end as int init $offset + $width;
-    if ($end >= $size) {
-        return $size;
+# Where a slice ends, as a length into `ahead` (the file from `offset` on, at least
+# MAX_SLICE bytes of it or all up to `size`): `width` bytes on, then on to just past
+# the end of that line, or the end of the file.
+func sliceEnd(ahead as bytes, newline as bytes, width as int, offset as int, size as int) {
+    def rest as int init $size - $offset;
+    if ($width >= $rest) {
+        return $rest;
     }
-    def limit as int init math.min($size, $offset + MAX_SLICE);
-    def nl as int init binary.indexOf($data, $newline, $end - 1, $limit);
+    def limit as int init math.min($rest, MAX_SLICE);
+    def nl as int init binary.indexOf($ahead, $newline, $width - 1, $limit);
     if ($nl >= 0) {
         return $nl + 1;
     }
-    if ($limit == $size) {
-        return $size;
+    if ($limit == $rest) {
+        return $rest;
     }
     throw Error{
         kind: "value",
         message: "wordcount: no line end within {MAX_SLICE} bytes of byte {$offset}"
     };
+}
+
+# Refuse an input whose size or modification time differs from begin's record.
+func unchanged(input as string, size as int, mtime as int) {
+    def st as fs.Stat init fs.stat($input);
+    if ($st.size != $size or $st.mtimeNanos != $mtime) {
+        changed($input);
+    }
+}
+
+func changed(input as string) {
+    throw Error{
+        kind: "value",
+        message: "wordcount: input " + $input + " changed while the job ran"
+    };
+}
+
+# Exactly n bytes from a file; a file that ends before them has changed.
+func readFully(f as fs.File, input as string, n as int) {
+    def out as bytes init fs.readBytes($f, $n);
+    while (len($out) < $n) {
+        def more as bytes init fs.readBytes($f, $n - len($out));
+        if (len($more) == 0) {
+            changed($input);
+        }
+        $out = binary.concat($out, $more);
+    }
+    return $out;
 }
 
 # Counts travel and rest as two parallel lists, `vocab` (the words) and `freq` (their

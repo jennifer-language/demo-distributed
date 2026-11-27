@@ -19,7 +19,15 @@
  * A connection task reads a request from its socket, sends the actor an event
  * carrying a reply channel, and writes the answer (a `proto.Msg`) back. So every
  * connection is strictly request and reply, read by one task, and the actor never
- * touches a socket.
+ * touches a socket. Each reply channel holds one answer and gets exactly one, so the
+ * actor's send never waits for a connection task, however slow its peer; a write
+ * that stalls past `WRITE_MS` ends that connection only.
+ *
+ * **Openings.** A connection that has not proved itself yet (no secret: has not sent
+ * a valid opening) counts against `MAX_OPENINGS`, and `MAX_OPENINGS_PER_HOST` for its
+ * address. Past either, the oldest such connection (of that address) is closed to
+ * make room, so a flood of idle connections cannot lock out a peer that completes
+ * its opening at once.
  *
  * **Connections.** Each starts with `Challenge`; the opening decides the rest:
  *
@@ -51,6 +59,7 @@ use time;
 use io;
 use term;
 use channel;
+use lists;
 use strings;
 use convert;
 
@@ -82,6 +91,12 @@ export def const OPENING_MS as int init 10000;
  * How long a connection task waits for the actor's answer before giving up.
  */
 export def const ANSWER_MS as int init 30000;
+
+/**
+ * How long one message the master writes may take to go out, in milliseconds; a
+ * peer that does not read for that long is closed.
+ */
+export def const WRITE_MS as int init 30000;
 
 /**
  * A request to the actor. Every variant with a `reply` gets exactly one answer. A
@@ -235,7 +250,7 @@ export func startLogged(c as config.MasterConfig, limits as state.Limits, lg as 
         net.close($m.discovery);
         $m.discovery = net.listenUDP(":{$c.discoveryPort}");
         $m.discovering = true;
-        task.discard(responder($m.discovery, $port));
+        task.discard(responder($m.discovery, $port, $c.token));
     } else {
         net.close($m.discovery);
     }
@@ -1206,9 +1221,9 @@ func closeSocket(sock as net.UDPSocket) {
 # Each spawn sits in a small function of its own, so the scope it copies is only
 # its parameters.
 
-func responder(sock as net.UDPSocket, port as int) {
+func responder(sock as net.UDPSocket, port as int, secret as string) {
     return spawn {
-        return beacon.serve($sock, $port);
+        return beacon.serve($sock, $port, $secret);
     };
 }
 
@@ -1217,6 +1232,18 @@ func responder(sock as net.UDPSocket, port as int) {
  * closed at once (logged with kind "limit").
  */
 export def const MAX_CONNECTIONS as int init 4096;
+
+/**
+ * The most connections still in their opening (not yet proved) at once; past it the
+ * oldest of them is closed (logged with kind "limit").
+ */
+export def const MAX_OPENINGS as int init 256;
+
+/**
+ * The most connections in their opening from one address; past it the oldest from
+ * that address is closed (logged with kind "limit").
+ */
+export def const MAX_OPENINGS_PER_HOST as int init 64;
 
 /**
  * How long an authenticated slot or client connection may stall, no byte arriving,
@@ -1241,19 +1268,35 @@ func acceptor(
     };
 }
 
+# A connection still in its opening: its id, the peer's address without the port,
+# and its task.
+def struct Opening {
+    id as int,
+    host as string,
+    conn as task of int
+};
+
 # Accept until the listener closes; every connection gets its own task, at most
-# MAX_CONNECTIONS at once. A failing accept (out of file descriptors, say) is tried
-# again after a pause that doubles up to ACCEPT_PAUSE_MAX_MS.
-func acceptLoop(
+# MAX_CONNECTIONS at once, at most MAX_OPENINGS (MAX_OPENINGS_PER_HOST from one
+# address) of them in their opening. A failing accept (out of file descriptors, say)
+# is tried again after a pause that doubles up to ACCEPT_PAUSE_MAX_MS.
+func acceptLoop( # lint-disable: L201
     listener as net.Listener,
     inbox as channel of Event,
     secret as string,
     heartbeatMs as int,
     lg as log.Logger) {
+    # One loop over accepted connections and its caps; the statement-count check
+    # (L201) is silenced on the signature, as for `run`.
     def served as int init 0;
     def open as list of task of int;
+    # Connections in their opening, oldest first; each reports its id on `proved`
+    # once its opening checked out; fewer than 2 * MAX_OPENINGS reports can wait.
+    def openings as list of Opening;
+    def proved as channel of int init channel.make(2 * MAX_OPENINGS);
     def pauseMs as int init 0;
     def turnedAway as int init 0;
+    def evicted as int init 0;
     while (true) {
         def conn as net.Conn;
         def failure as string init "";
@@ -1291,9 +1334,103 @@ func acceptLoop(
             log.info($lg, "accepting connections again", {"closed": "{$turnedAway}"});
             $turnedAway = 0;
         }
+        $openings = stillOpening($openings, $proved);
+        def host as string init hostOf($conn);
+        def victim as int init oldestOpening($openings, $host);
+        if ($victim >= 0) {
+            task.cancel($openings[$victim].conn);
+            $openings = lists.concat($openings[..$victim], $openings[$victim + 1..]);
+            if ($evicted == 0) {
+                log.warn(
+                    $lg,
+                    "too many connections in their opening; closing the oldest",
+                    {
+                        "kind": "limit",
+                        "max": "{MAX_OPENINGS}",
+                        "perHost": "{MAX_OPENINGS_PER_HOST}",
+                        "host": $host
+                    });
+            }
+            $evicted = $evicted + 1;
+        } elseif ($evicted > 0) {
+            log.info($lg, "openings below their cap again", {"closed": "{$evicted}"});
+            $evicted = 0;
+        }
         $served = $served + 1;
-        $open[] = connection($conn, $served, $inbox, $secret, $heartbeatMs);
+        def t as task of int init connection(
+            $conn,
+            $served,
+            $inbox,
+            $proved,
+            $secret,
+            $heartbeatMs);
+        $open[] = $t;
+        $openings[] = Opening{id: $served, host: $host, conn: $t};
     }
+}
+
+# The openings still going: those whose task ended, or whose id arrived on `proved`,
+# are dropped.
+func stillOpening(openings as list of Opening, proved as channel of int) {
+    def done as map of int to bool;
+    def draining as bool init true;
+    while ($draining) {
+        try {
+            $done[channel.recvTimeout($proved, 0)] = true;
+        } catch (e) {
+            if ($e.kind != "timeout") {
+                throw $e;
+            }
+            $draining = false;
+        }
+    }
+    def out as list of Opening;
+    for (def o in $openings) {
+        if (not maps.has($done, $o.id) and not task.poll($o.conn)) {
+            $out[] = $o;
+        }
+    }
+    return $out;
+}
+
+# Which opening makes room for a new one from `host`: the oldest from that host when
+# it has MAX_OPENINGS_PER_HOST, else the oldest of all at MAX_OPENINGS; -1 for none.
+func oldestOpening(openings as list of Opening, host as string) {
+    def first as int init -1;
+    def count as int init 0;
+    for (def i in 0..len($openings)) {
+        if ($openings[$i].host == $host) {
+            if ($first < 0) {
+                $first = $i;
+            }
+            $count = $count + 1;
+        }
+    }
+    if ($count >= MAX_OPENINGS_PER_HOST) {
+        return $first;
+    }
+    if (len($openings) >= MAX_OPENINGS) {
+        return 0;
+    }
+    return -1;
+}
+
+# The peer's address without its port ("" when it cannot be read).
+func hostOf(conn as net.Conn) {
+    def peer as string init "";
+    try {
+        $peer = net.address($conn);
+    } catch (e) {
+        if ($e.kind == "cancelled") {
+            throw $e;
+        }
+        return "";
+    }
+    def colon as int init strings.lastIndexOf($peer, ":");
+    if ($colon < 0) {
+        return $peer;
+    }
+    return $peer[..$colon];
 }
 
 # The pause after a failed accept: ACCEPT_PAUSE_MS first, then doubling.
@@ -1326,15 +1463,17 @@ func discardAll(tasks as list of task of int) {
     }
 }
 
-# `id` numbers the connection, unique while the master runs.
+# `id` numbers the connection, unique while the master runs; it is sent on `proved`
+# once the opening checked out.
 func connection(
     conn as net.Conn,
     id as int,
     inbox as channel of Event,
+    proved as channel of int,
     secret as string,
     heartbeatMs as int) {
     return spawn {
-        serveConnection($conn, $id, $inbox, $secret, $heartbeatMs);
+        serveConnection($conn, $id, $inbox, $proved, $secret, $heartbeatMs);
         return 0;
     };
 }
@@ -1354,15 +1493,13 @@ func serveConnection(
     conn as net.Conn,
     id as int,
     inbox as channel of Event,
+    proved as channel of int,
     secret as string,
     heartbeatMs as int) {
     defer wire.closeQuietly($conn);
     try {
         def nonce as string init proto.nonce();
-        wire.send(
-            $conn,
-            proto.Msg.Challenge{protocol: release.PROTOCOL, nonce: $nonce},
-            proto.MAX_FRAME);
+        put($conn, proto.Msg.Challenge{protocol: release.PROTOCOL, nonce: $nonce});
         def opening as proto.Msg init wire.receiveWithin($conn, proto.MAX_FRAME, OPENING_MS);
         def claim as Claim init Claim{role: "", nonce: "", proof: "", protocol: 0};
         match ($opening) {
@@ -1391,16 +1528,14 @@ func serveConnection(
                 };
             }
             else {
-                wire.send(
-                    $conn,
-                    proto.Msg.Refused{reason: "expected Hello, Attach or Client"},
-                    proto.MAX_FRAME);
+                put($conn, proto.Msg.Refused{reason: "expected Hello, Attach or Client"});
                 return;
             }
         }
         if (refuse($conn, $claim, $secret, $nonce)) {
             return;
         }
+        channel.send($proved, $id);
         def welcome as proto.Msg init proto.Msg.Welcome{
             nodeId: "",
             queues: [],
@@ -1425,7 +1560,7 @@ func serveConnection(
             }
         }
         $welcome = vouched($welcome, $secret, $claim.role, $nonce, $claim.nonce);
-        wire.send($conn, $welcome, proto.MAX_FRAME);
+        put($conn, $welcome);
         match ($welcome) {
             when Welcome(w) {
                 match ($opening) {
@@ -1455,7 +1590,7 @@ func refuse(conn as net.Conn, claim as Claim, secret as string, nonce as string)
     if ($reason == "") {
         return false;
     }
-    wire.send($conn, proto.Msg.Refused{reason: $reason}, proto.MAX_FRAME);
+    put($conn, proto.Msg.Refused{reason: $reason});
     return true;
 }
 
@@ -1503,17 +1638,16 @@ func controlLoop(
                     });
             }
             else {
-                wire.send(
+                put(
                     $conn,
                     proto.Msg.Problem{
                         errorKind: "proto",
                         message: "a control connection takes Heartbeat and Control"
-                    },
-                    proto.MAX_FRAME);
+                    });
                 return;
             }
         }
-        wire.send($conn, channel.recvTimeout($reply, ANSWER_MS), proto.MAX_FRAME);
+        put($conn, channel.recvTimeout($reply, ANSWER_MS));
     }
 }
 
@@ -1566,18 +1700,17 @@ func slotLoop(
                     });
             }
             else {
-                wire.send(
+                put(
                     $conn,
                     proto.Msg.Problem{
                         errorKind: "proto",
                         message: "a slot connection takes Lease, Result and Failed"
-                    },
-                    proto.MAX_FRAME);
+                    });
                 return;
             }
         }
         def answer as proto.Msg init channel.recvTimeout($reply, ANSWER_MS);
-        wire.send($conn, $answer, proto.MAX_FRAME);
+        put($conn, $answer);
         if (proto.name($answer) == "Task") {
             net.setIdleTimeout($conn, 0);
         }
@@ -1605,18 +1738,23 @@ func clientLoop(conn as net.Conn, inbox as channel of Event) {
             }
             when Query(q) { channel.send($inbox, Event.Query{jobId: $q.jobId, reply: $reply}); }
             else {
-                wire.send(
+                put(
                     $conn,
                     proto.Msg.Problem{
                         errorKind: "proto",
                         message: "a client connection takes Submit and Query"
-                    },
-                    proto.MAX_FRAME);
+                    });
                 return;
             }
         }
-        wire.send($conn, channel.recvTimeout($reply, ANSWER_MS), proto.MAX_FRAME);
+        put($conn, channel.recvTimeout($reply, ANSWER_MS));
     }
+}
+
+# Write one message to a peer within WRITE_MS; a peer that does not read ends its
+# connection with kind "timeout".
+func put(conn as net.Conn, m as proto.Msg) {
+    wire.sendWithin($conn, $m, proto.MAX_FRAME, WRITE_MS);
 }
 
 # Send an event without waiting for an answer; nothing to do if the master stopped.

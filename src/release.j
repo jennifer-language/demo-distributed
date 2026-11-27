@@ -28,4 +28,4 @@ export def const VERSION as string init "0.1.0";
  * any incompatible change; a peer speaking another version is refused at the
  * handshake.
  */
-export def const PROTOCOL as int init 2;
+export def const PROTOCOL as int init 3;

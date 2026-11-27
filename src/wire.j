@@ -31,6 +31,21 @@ export func send(conn as net.Conn, m as proto.Msg, maxBytes as int) {
 }
 
 /**
+ * Write one message, taking at most `waitMs` for it; the write deadline is cleared
+ * afterwards.
+ * @param conn {net.Conn} the connection
+ * @param m {proto.Msg} the message
+ * @param maxBytes {int} the cap on the frame body
+ * @param waitMs {int} the longest the write may take, in milliseconds (at least 1)
+ * @throws {Error} as `send`; kind "timeout" when the peer did not take it in time
+ */
+export func sendWithin(conn as net.Conn, m as proto.Msg, maxBytes as int, waitMs as int) {
+    net.setWriteDeadline($conn, $waitMs);
+    send($conn, $m, $maxBytes);
+    net.setWriteDeadline($conn, 0);
+}
+
+/**
  * Read one message, waiting for it as long as the connection's read deadline allows.
  * @param conn {net.Conn} the connection
  * @param maxBytes {int} the cap on the frame body

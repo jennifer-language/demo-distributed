@@ -238,7 +238,7 @@ func submitAndFollow(c as config.SubmitConfig) {
     }
     def found as list of string init [$c.master];
     if ($c.master == "") {
-        $found = beacon.discover($c.discoveryPort, beacon.DISCOVER_MS);
+        $found = beacon.discover($c.discoveryPort, beacon.DISCOVER_MS, $c.token);
         if (len($found) == 0) {
             fail("no master answered on discovery port {$c.discoveryPort}; give one with --master");
         }

@@ -154,7 +154,7 @@ export func run(
     while (true) {
         def addrs as list of string init [$c.master];
         if ($c.master == "") {
-            $addrs = findMaster($c.discoveryPort, $lg);
+            $addrs = findMaster($c.discoveryPort, $c.token, $lg);
             if (len($addrs) == 0) {
                 return 0;
             }
@@ -893,10 +893,10 @@ export func shorten(text as string) {
 
 # Discover masters, asking again every RETRY_MS: every address that answered, in
 # the order of the answers; none when a signal ends the wait.
-func findMaster(port as int, lg as log.Logger) {
+func findMaster(port as int, secret as string, lg as log.Logger) {
     def told as bool init false;
     while (true) {
-        def found as list of string init beacon.discover($port, beacon.DISCOVER_MS);
+        def found as list of string init beacon.discover($port, beacon.DISCOVER_MS, $secret);
         if (len($found) > 0) {
             return $found;
         }

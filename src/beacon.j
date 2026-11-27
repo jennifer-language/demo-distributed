@@ -6,10 +6,13 @@
 /**
  * Finding the master on the local network by UDP broadcast.
  *
- * The master answers on its discovery port: a `query` datagram gets an `offer`
- * naming the master's TCP port and protocol version. A worker (or `submit`) that
- * was not told where the master is sends one query to the limited broadcast address
- * and one to loopback, then collects offers for a short window.
+ * The master answers on its discovery port: a `query` datagram, carrying a fresh
+ * nonce, gets an `offer` naming the master's TCP port and protocol version, and with
+ * a shared secret a proof answering the nonce. A worker (or `submit`) that was not
+ * told where the master is sends one query to the limited broadcast address and one
+ * to loopback, then collects offers for a short window. With a secret it keeps only
+ * offers whose proof checks out, so a host without the secret cannot answer first.
+ * A proof is good for the query it answers only.
  *
  * **Why both.** A broadcast can be refused outright (a container without a
  * broadcast route, a firewall, a missing privilege) and does not always reach a
@@ -22,7 +25,7 @@
  * both work.
  *
  * Datagrams are small JSON objects; anything else arriving on the port, including a
- * query for another protocol version, is ignored.
+ * query for another protocol version or one without a well-formed nonce, is ignored.
  * @module beacon
  * @author mplx <jennifer@mplx.dev>
  * @license LGPL-3.0-only
@@ -34,6 +37,7 @@ use strings;
 use encoding;
 
 import "./release.j" as release;
+import "./proto.j" as proto;
 
 /**
  * The limited broadcast address: every host on this link.
@@ -58,17 +62,21 @@ def const READ_SIZE as int init 1024;
  * own task; close the socket from elsewhere to stop it.
  * @param sock {net.UDPSocket} the discovery socket, bound by the caller
  * @param tcpPort {int} the master's TCP port, announced in each offer
+ * @param secret {string} the shared secret proved in each offer, "" for none
  * @return {int} how many queries were answered
  */
-export func serve(sock as net.UDPSocket, tcpPort as int) {
-    def offer as bytes init encoding.encode("utf-8", offerText($tcpPort));
+export func serve(sock as net.UDPSocket, tcpPort as int, secret as string) {
     def answered as int init 0;
     def open as bool init true;
     while ($open) {
         try {
             def d as net.Datagram init net.recvFrom($sock, READ_SIZE);
-            if (isQuery($d.data)) {
-                sendQuietly($sock, $d.peer, $offer);
+            def nonce as string init queryNonce($d.data);
+            if ($nonce != "") {
+                def offer as string init offerText(
+                    $tcpPort,
+                    proto.offerProof($secret, $nonce, $tcpPort));
+                sendQuietly($sock, $d.peer, encoding.encode("utf-8", $offer));
                 $answered = $answered + 1;
             }
         } catch (e) {
@@ -83,17 +91,20 @@ export func serve(sock as net.UDPSocket, tcpPort as int) {
 }
 
 /**
- * Look for masters answering on `port`, listening for `timeoutMs`.
+ * Look for masters answering on `port`, listening for `timeoutMs`. With a secret,
+ * an offer without the right proof is ignored.
  * @param port {int} the discovery port
  * @param timeoutMs {int} how long to collect offers
+ * @param secret {string} the shared secret, "" for none
  * @return {list of string} the masters' TCP addresses (`host:port`), in the order
  *     they answered, without repeats
  */
-export func discover(port as int, timeoutMs as int) {
+export func discover(port as int, timeoutMs as int, secret as string) {
     def sock as net.UDPSocket init net.listenUDP(":0");
     defer closeQuietly($sock);
     enableBroadcast($sock);
-    def query as bytes init encoding.encode("utf-8", queryText());
+    def nonce as string init proto.nonce();
+    def query as bytes init encoding.encode("utf-8", queryText($nonce));
     sendQuietly($sock, BROADCAST_ADDRESS + ":{$port}", $query);
     sendQuietly($sock, LOOPBACK_ADDRESS + ":{$port}", $query);
     def found as list of string;
@@ -102,7 +113,7 @@ export func discover(port as int, timeoutMs as int) {
     while ($listening) {
         try {
             def d as net.Datagram init net.recvFrom($sock, READ_SIZE);
-            def addr as string init offeredAddress($d.data, $d.peer);
+            def addr as string init offeredAddress($d.data, $d.peer, $nonce, $secret);
             if ($addr != "" and not contains($found, $addr)) {
                 $found[] = $addr;
             }
@@ -118,50 +129,61 @@ export func discover(port as int, timeoutMs as int) {
 
 /**
  * The text of a query datagram.
+ * @param nonce {string} the query's fresh nonce (`proto.nonce`)
  * @return {string} the query
  */
-export func queryText() {
+export func queryText(nonce as string) {
     def v as json.Value init json.map({"protocol": release.PROTOCOL});
     $v = json.set($v, "/distributed", "query");
+    $v = json.set($v, "/nonce", $nonce);
     return json.encode($v);
 }
 
 /**
  * The text of an offer datagram.
  * @param tcpPort {int} the master's TCP port
+ * @param proof {string} the proof answering the query (`proto.offerProof`), "" for none
  * @return {string} the offer
  */
-export func offerText(tcpPort as int) {
+export func offerText(tcpPort as int, proof as string) {
     def v as json.Value init json.map({"protocol": release.PROTOCOL, "port": $tcpPort});
     $v = json.set($v, "/distributed", "offer");
+    $v = json.set($v, "/proof", $proof);
     return json.encode($v);
 }
 
 /**
- * Whether a datagram is a query of this protocol version.
+ * The nonce of a query datagram of this protocol version; "" for anything else,
+ * a query without a well-formed nonce included.
  * @param raw {bytes} the datagram
- * @return {bool} true for a query
+ * @return {string} the query's nonce, or ""
  */
-export func isQuery(raw as bytes) {
+export func queryNonce(raw as bytes) {
     def v as json.Value init parse($raw);
-    return json.typeOf($v, "/distributed") == "string" and
-        json.asString($v, "/distributed") == "query" and
-        json.typeOf($v, "/protocol") == "int" and json.asInt($v, "/protocol") == release.PROTOCOL;
+    if (not isMessage($v, "query") or json.typeOf($v, "/nonce") != "string") {
+        return "";
+    }
+    def nonce as string init json.asString($v, "/nonce");
+    if (not proto.isNonce($nonce)) {
+        return "";
+    }
+    return $nonce;
 }
 
 /**
  * The master address an offer datagram describes: the sender's host and the
- * announced port; "" when the datagram is not a valid offer of this protocol.
+ * announced port; "" when the datagram is not a valid offer of this protocol, or,
+ * with a secret, its proof does not answer `nonce`.
  * @param raw {bytes} the datagram
  * @param peer {string} where it came from, `host:port`
+ * @param nonce {string} the nonce of the query sent
+ * @param secret {string} the shared secret, "" for none
  * @return {string} `host:port`, or ""
  */
-export func offeredAddress(raw as bytes, peer as string) {
+export func offeredAddress(raw as bytes, peer as string, nonce as string, secret as string) {
     def v as json.Value init parse($raw);
-    if (json.typeOf($v, "/distributed") != "string" or
-        json.asString($v, "/distributed") != "offer" or
-        json.typeOf($v, "/protocol") != "int" or json.asInt($v, "/protocol") != release.PROTOCOL or
-        json.typeOf($v, "/port") != "int") {
+    if (not isMessage($v, "offer") or json.typeOf($v, "/port") != "int" or
+        json.typeOf($v, "/proof") != "string") {
         return "";
     }
     def port as int init json.asInt($v, "/port");
@@ -169,10 +191,20 @@ export func offeredAddress(raw as bytes, peer as string) {
     if ($port < 1 or $port > 65535 or $colon < 1) {
         return "";
     }
+    if (not proto.checkOfferProof($secret, $nonce, $port, json.asString($v, "/proof"))) {
+        return "";
+    }
     return $peer[..$colon] + ":{$port}";
 }
 
 # --- helpers --------------------------------------------------------------------
+
+# Whether a datagram is a message of this protocol version named `what`.
+func isMessage(v as json.Value, what as string) {
+    return json.typeOf($v, "/distributed") == "string" and
+        json.asString($v, "/distributed") == $what and
+        json.typeOf($v, "/protocol") == "int" and json.asInt($v, "/protocol") == release.PROTOCOL;
+}
 
 # A datagram as JSON; anything unreadable becomes null, which matches nothing.
 func parse(raw as bytes) {

@@ -1,6 +1,6 @@
 # Protocol
 
-Two parts: discovery over UDP, everything else over TCP. Protocol version: **2**
+Two parts: discovery over UDP, everything else over TCP. Protocol version: **3**
 (`release.PROTOCOL`); a peer speaking another version is refused.
 
 ## Discovery (UDP, port 7401)
@@ -11,15 +11,22 @@ answers for 700 ms. Loopback is asked too because a broadcast can be refused (a
 container, a firewall) and does not always reach a listener on the same machine.
 
 ```json
-{"distributed": "query", "protocol": 2}
-{"distributed": "offer", "protocol": 2, "port": 7400}
+{"distributed": "query", "protocol": 3, "nonce": "<32 hex digits>"}
+{"distributed": "offer", "protocol": 3, "port": 7400, "proof": "<64 hex digits or empty>"}
 ```
 
 The master answers each query with an offer. The master's address is the address
 the offer **came from**, with the port from the message: an answer cannot point
 anyone at a machine other than its own. Anything else arriving on the port is
-ignored. Discovery is not authenticated: with a token, a peer checks the master's
-proof at the opening and skips an answer that fails it.
+ignored, a query without a well-formed nonce (as in the opening, below) included.
+
+The query's `nonce` is fresh for each query. With a shared secret the offer's
+`proof` is the hex HMAC-SHA256, keyed with the secret, of
+`"offer|" + nonce + "|" + port` (port in decimal); without one it is `""`. A peer
+with a secret checks it in constant time and ignores an offer that fails, listening
+on for the rest of its window, so a host without the secret cannot answer first. A
+peer without a secret does not check it. An offer proves knowledge of the secret,
+not that the sender is the master: the opening's mutual proof still decides.
 
 ## Frames (TCP, port 7400)
 
@@ -88,7 +95,9 @@ checked. The secret never crosses the network; the traffic is not encrypted.
 | control connection | closed by the master after 5 heartbeats plus a second of silence |
 | slot, client connection | closed by the master after 120 s without a byte, except a slot while it runs a task |
 | `Idle.retryMs`, `Welcome.heartbeatMs` | at most 60000; `retryMs` at least 1, a worker's `heartbeatMs` at least 1 |
+| writes | the master closes a connection whose peer does not take a message within 30 s |
 | connections | at most 4096 open at the master; a further one is closed at once |
+| openings | at most 256 connections before their opening checked out, 64 per address; past that the oldest is closed |
 
 ## Control connection
 

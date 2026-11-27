@@ -139,6 +139,41 @@ func testChangedInputIsRefused() {
     testing.assertEqual($caught, "value");
 }
 
+# Rewritten in place with the same size: the modification time tells.
+func testSameSizeRewriteIsRefused() {
+    def p as string init textFile("alpha beta\ngamma\n");
+    defer fs.remove($p);
+    def b as kind.Begun init begin(specFor($p));
+    time.sleep(time.fromMilliseconds(20));
+    fs.writeString($p, "ALPHA BETA\nGAMMA\n");
+    def caught as string init "";
+    try {
+        plan(json.map(), $b.cursor, 0);
+    } catch (e) {
+        $caught = $e.kind;
+    }
+    testing.assertEqual($caught, "value");
+}
+
+# Planning resumes from the cursor's offset deep in a file of several MiB, and the
+# slices still cover the text exactly, whole lines and whole characters.
+func testSlicesDeepInTheFile() {
+    def lines as list of string;
+    def line as string init "Ἐν ἀρχῇ ἦν ὁ λόγος, and the word was text; ";
+    for (def i in 0..(12 * MAX_SLICE // encoding.lenBytes($line) + 50)) {
+        $lines[] = $line + "{$i}";
+    }
+    def text as string init strings.join($lines, "\n") + "\n";
+    def p as string init textFile($text);
+    defer fs.remove($p);
+    def parts as list of string init slices($p, 300_000);
+    testing.assertTrue(len($parts) > 40);
+    for (def part in $parts) {
+        testing.assertTrue(strings.endsWith($part, "\n"));
+    }
+    testing.assertEqual(strings.join($parts, ""), $text);
+}
+
 func testBeginRejectsBadOptions() {
     testing.assertThrowsArgs("beginWith", ['{}'], "value");
     testing.assertThrowsArgs("beginWith", ['{"input": "/nonexistent/x.txt"}'], "value");

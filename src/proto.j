@@ -517,6 +517,34 @@ export func checkMasterProof(
 }
 
 /**
+ * The master's proof in a discovery offer, answering the query's nonce; "" when
+ * there is no secret.
+ * @param secret {string} the shared secret, "" for none
+ * @param queryNonce {string} the nonce of the query answered
+ * @param port {int} the TCP port the offer names
+ * @return {string} hex HMAC-SHA256 of `offer|queryNonce|port`, or ""
+ */
+export func offerProof(secret as string, queryNonce as string, port as int) {
+    return mac($secret, "offer|" + $queryNonce + "|{$port}");
+}
+
+/**
+ * Whether an offer's `given` proof is right, compared in constant time. With no
+ * secret configured every proof is accepted; with one, "" is refused.
+ * @param secret {string} the shared secret, "" for none
+ * @param queryNonce {string} the nonce of this peer's query
+ * @param port {int} the TCP port the offer names
+ * @param given {string} the offer's proof
+ * @return {bool} true when accepted
+ */
+export func checkOfferProof(secret as string, queryNonce as string, port as int, given as string) {
+    if ($secret == "") {
+        return true;
+    }
+    return same(offerProof($secret, $queryNonce, $port), $given);
+}
+
+/**
  * The role an opening proves.
  * @param opening {Msg} `Hello`, `Attach` or `Client`
  * @return {string} `ROLE_HELLO`, `ROLE_ATTACH` or `ROLE_CLIENT`

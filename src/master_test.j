@@ -502,3 +502,53 @@ func testKeyboardActionsBecomeEvents() {
     testing.assertEqual($d.ui.message, "job j2 has ended");
     testing.assertEqual(len($d.replies), 1);
 }
+
+# Raw connections that read the master's Challenge and then say nothing: a flood of
+# openings from this host.
+func floodOpenings(address as string, n as int) {
+    def conns as list of net.Conn;
+    for (def i in 0..$n) {
+        def c as net.Conn init net.connect($address);
+        wire.receiveWithin($c, proto.MAX_FRAME, WAIT_MS);
+        $conns[] = $c;
+    }
+    return $conns;
+}
+
+# Whether the master closed a connection (as opposed to still waiting on it).
+func closedByMaster(c as net.Conn) {
+    def closed as bool init false;
+    try {
+        wire.receiveWithin($c, proto.MAX_FRAME, 50);
+    } catch (e) {
+        $closed = $e.kind == "closed";
+    }
+    return $closed;
+}
+
+func testAFloodOfOpeningsDoesNotLockOutPeers() {
+    def dir as string init fs.makeTempDir("", "master-test-");
+    defer fs.removeAll($dir);
+    def c as config.MasterConfig init masterConfig($dir, "s3cret");
+    def m as Master init startLogged($c, fastLimits(), quiet());
+    def mt as task of int init runMaster($m, $c);
+    def flood as list of net.Conn init floodOpenings($m.address, MAX_OPENINGS_PER_HOST + 20);
+    # A worker and a client, proving the token, get in and run a job meanwhile.
+    def w as task of int init runWorker($m.address, 2, "s3cret");
+    def conn as net.Conn init client.connect($m.address, "s3cret");
+    def id as string init client.submit($conn, "pi", 0, json.map({"digits": "64"}), json.map());
+    testing.assertEqual(client.waitFor($conn, $id, 50).status, "Finished");
+    wire.closeQuietly($conn);
+    # The oldest openings were closed to make room; at most the cap still wait.
+    def closed as int init 0;
+    for (def f in $flood) {
+        if (closedByMaster($f)) {
+            $closed = $closed + 1;
+        }
+        wire.closeQuietly($f);
+    }
+    testing.assertTrue($closed >= len($flood) - MAX_OPENINGS_PER_HOST);
+    testing.assertEqual(command($m, "n1", "leave"), proto.Msg.Ack{accepted: true});
+    testing.assertEqual(task.waitTimeout($w, WAIT_MS), 0);
+    testing.assertEqual(finish($m, $mt), 0);
+}

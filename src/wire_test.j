@@ -10,6 +10,7 @@
 
 use testing;
 use task;
+use channel;
 use binary;
 use strings;
 use encoding;
@@ -137,4 +138,39 @@ func askSilent(waitMs as int) {
 
 func testRequestGivesUpOnASilentPeer() {
     testing.assertThrowsArgs("askSilent", [200], "timeout");
+}
+
+# Accept one connection, hold it without reading until `release` gets a value, then
+# close.
+func deafPeer(l as net.Listener, release as channel of bool) {
+    return spawn {
+        def c as net.Conn init net.accept($l);
+        channel.recv($release);
+        closeQuietly($c);
+        return true;
+    };
+}
+
+# Messages of about a MiB each, to a peer that never reads, until a write times out;
+# how many went out.
+func sendUntilStalled(c as net.Conn) {
+    def big as proto.Msg init proto.Msg.Refused{reason: strings.replicate("x", 1_000_000)};
+    def sent as int init 0;
+    while ($sent < 1000) {
+        sendWithin($c, $big, proto.MAX_FRAME, 200);
+        $sent = $sent + 1;
+    }
+    return $sent;
+}
+
+func testSendWithinTimesOutOnAPeerThatDoesNotRead() {
+    def l as net.Listener init net.listen("127.0.0.1:0");
+    defer net.close($l);
+    def release as channel of bool init channel.make(1);
+    def peer as task of bool init deafPeer($l, $release);
+    def c as net.Conn init net.connect(net.address($l));
+    defer closeQuietly($c);
+    testing.assertThrowsArgs("sendUntilStalled", [$c], "timeout");
+    channel.send($release, true);
+    task.wait($peer);
 }
