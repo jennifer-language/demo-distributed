@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
 #
-# The full gate (scripts/check.sh) on every push and pull request, against the tip of
-# Jennifer's main branch: the floor is 0.28.0, which only a development build satisfies
-# until it is released. A weekly run catches upstream changes without a push of our own.
+# The full gate (scripts/check.sh) on every push and pull request, against the pinned
+# Jennifer release (JENNIFER_PIN, also the floor in deck.toml). A weekly run catches a
+# change in the runner image without a push of our own.
 
 name: ci
 
@@ -19,6 +19,9 @@ on:
 permissions:
   contents: read
 
+env:
+  JENNIFER_PIN: "0.28.0"
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -26,21 +29,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: stable
-
-      - name: Build jennifer from main
-        # The bundled modules (args.j, flatdb.j, screen.j, ...) are Jennifer source that a
-        # package installs separately; JENNIFER_SYSMODDIR points at the checkout's copy.
+      - name: Install the pinned Jennifer release
+        working-directory: ${{ runner.temp }}
         run: |
-          git clone --depth 1 https://github.com/jennifer-language/jennifer.git "$RUNNER_TEMP/jennifer"
-          cd "$RUNNER_TEMP/jennifer"
-          go build -o "$RUNNER_TEMP/bin/jennifer" ./cmd/jennifer
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          echo "JENNIFER_SYSMODDIR=$RUNNER_TEMP/jennifer/modules" >> "$GITHUB_ENV"
-          echo "jennifer main @ $(git rev-parse --short HEAD)"
+          base="https://github.com/jennifer-language/jennifer/releases/download/$JENNIFER_PIN"
+          deb="jennifer_${JENNIFER_PIN}_amd64.deb"
+          curl -fsSLO "$base/$deb"
+          curl -fsSLO "$base/$deb.sha256"
+          sha256sum -c "$deb.sha256"
+          sudo dpkg -i "$deb"
+
+      # A development build would satisfy every pragma-jennifer-version floor, so
+      # assert the exact release rather than trusting the install.
+      - name: Verify the interpreter is the pinned release
+        run: |
+          got=$(jennifer version)
+          echo "jennifer version: $got"
+          if [ "$got" != "$JENNIFER_PIN" ]; then
+            echo "::error::expected jennifer $JENNIFER_PIN, got '$got'"
+            exit 1
+          fi
 
       - name: Check
         # Forgejo's runner is a small shared host: the smoke run gets twice the time.
