@@ -5,7 +5,8 @@ demo of it. A **master** schedules tasks from priority queues; **workers** find 
 master on the local network, take tasks for the queues they serve and return results;
 the master combines them into each job's result.
 
-Start with [docs/overview.md](docs/overview.md).
+Start with [docs/overview.md](docs/overview.md), or the academy talk
+[Distributed computing in Jennifer](https://academy.jennifer-lang.dev/talks/mplx/distributed/).
 
 ## Job kinds
 
@@ -57,7 +58,7 @@ chmod +x /tmp/jobs/hello.sh
 In the fourth terminal, submit jobs and watch the master's screen:
 
 ```sh
-# Count the words of the World English Bible, uploaded with the job; --wait prints
+# Count the words of the World English Bible™, uploaded with the job; --wait prints
 # the result: 925038 words, "the" 67866 times.
 ./bin/distributed submit wordcount -f input=data/web.txt.gz -o top=5 --wait
 
