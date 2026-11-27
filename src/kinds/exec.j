@@ -17,7 +17,9 @@
  *
  *     script   the program's file name in the workers' exec directory (required)
  *     tasks    how many times to run it; 0 is endless (default 1)
- *     args     extra arguments, separated by spaces (default none)
+ *     args     extra arguments (default none): a JSON list of strings, or a string
+ *              split like a POSIX shell's words (see `parseArgs`); at most
+ *              `MAX_ARGS` arguments, `MAX_ARGS_BYTES` bytes in all
  *     timeout  seconds a run may take before it is stopped; 0 is no limit (default 0)
  *
  * Each task runs `script INDEX COUNT [ARGS...]`: its task index from 0, and the job's
@@ -29,13 +31,13 @@
  * task order. Tasks are fixed-size: the master's size budget does not apply; a task
  * reports its run time in milliseconds as its units.
  *
- * **How a program runs.** In its own session and process group (`setsid`), in the
- * exec directory, with only `PATH`, `HOME` and `LANG` of the worker's environment
- * (`env -i`; `PATH` defaults to `DEFAULT_PATH`): the worker's token and other
- * variables never reach it. At its timeout the whole group gets SIGTERM, after
- * `GRACE_MS` SIGKILL; children it started go with it, and after every run any that
- * are left in the group are killed. Needs `setsid` (util-linux) and GNU `env`
- * (coreutils 8.28 or later, for `-C`) on the worker.
+ * **How a program runs.** As the leader of a process group of its own
+ * (`os.SpawnOptions.group`), in the exec directory, with only `PATH`, `HOME` and
+ * `LANG` of the worker's environment (`PATH` defaults to `DEFAULT_PATH`): the
+ * worker's token and other variables never reach it. At its timeout the whole group
+ * gets SIGTERM, after `GRACE_MS` SIGKILL; children it started go with it, and after
+ * every run any that are left in the group are killed. A child that moves itself to
+ * another group (`setsid`) is out of reach.
  *
  * At most `kind.MAX_PENDING` results (`kind.MAX_PENDING_BYTES` of output) wait for an
  * earlier task; one more fails the job with `"limit"`.
@@ -85,6 +87,16 @@ export def const PASSED_ENV as list of string init ["PATH", "HOME", "LANG"];
  * A program's `PATH` when the worker has none.
  */
 export def const DEFAULT_PATH as string init "/usr/local/bin:/usr/bin:/bin";
+
+/**
+ * The most extra arguments a job may pass.
+ */
+export def const MAX_ARGS as int init 256;
+
+/**
+ * The most bytes the extra arguments may hold together.
+ */
+export def const MAX_ARGS_BYTES as int init 65_536;
 
 # Bytes of stderr quoted in a failure.
 def const ERROR_TAIL as int init 400;
@@ -145,6 +157,72 @@ export func execDir() {
     return os.getEnv(EXEC_DIR_ENV);
 }
 
+/**
+ * A string split into arguments as a POSIX shell splits words, without expansions:
+ * spaces, tabs and newlines separate them; `'...'` is taken literally; in `"..."` a
+ * backslash escapes only `"` and itself; elsewhere a backslash takes the next
+ * character literally. `''` and `""` are an empty argument.
+ * @param text {string} the text
+ * @return {list of string} the arguments
+ * @throws {Error} kind "value" for an unterminated quote or a trailing backslash;
+ *     "limit" past `MAX_ARGS` arguments or `MAX_ARGS_BYTES` bytes
+ */
+export func parseArgs(text as string) {
+    def out as list of string;
+    def word as list of string;
+    def inWord as bool init false;
+    def quote as string init "";
+    def escaped as bool init false;
+    for (def c in strings.chars($text)) {
+        if ($escaped) {
+            if ($quote == '"' and $c != '"' and $c != '\') {
+                $word[] = '\';
+            }
+            $word[] = $c;
+            $escaped = false;
+        } elseif ($quote == "'") {
+            if ($c == "'") {
+                $quote = "";
+            } else {
+                $word[] = $c;
+            }
+        } elseif ($quote == '"') {
+            if ($c == '"') {
+                $quote = "";
+            } elseif ($c == '\') {
+                $escaped = true;
+            } else {
+                $word[] = $c;
+            }
+        } elseif ($c == " " or $c == "\t" or $c == "\n") {
+            if ($inWord) {
+                $out[] = strings.join($word, "");
+                $word = [];
+                $inWord = false;
+            }
+        } else {
+            $inWord = true;
+            if ($c == "'" or $c == '"') {
+                $quote = $c;
+            } elseif ($c == '\') {
+                $escaped = true;
+            } else {
+                $word[] = $c;
+            }
+        }
+    }
+    if ($quote != "") {
+        throw Error{kind: "value", message: "exec: args: unterminated " + $quote + " quote"};
+    }
+    if ($escaped) {
+        throw Error{kind: "value", message: "exec: args: a backslash at the end"};
+    }
+    if ($inWord) {
+        $out[] = strings.join($word, "");
+    }
+    return checkedArgs($out);
+}
+
 # --- the kind's functions -------------------------------------------------------
 
 func begin(spec as json.Value) {
@@ -170,10 +248,7 @@ func begin(spec as json.Value) {
         "timeoutMs": $timeout * 1000
     });
     $cursor = json.set($cursor, "/script", $script);
-    $cursor = json.set(
-        $cursor,
-        "/args",
-        json.list(splitArgs(kind.optionString($spec, "args", ""))));
+    $cursor = json.set($cursor, "/args", json.list(argsOption($spec)));
     def acc as json.Value init json.map({
         "tasks": $tasks,
         "done": 0,
@@ -236,10 +311,7 @@ func work(payload as json.Value) {
         $argv[] = $a;
     }
     def started as int init nowMs();
-    def r as os.BytesResult init runFor(
-        $script,
-        command($dir, $argv),
-        json.asInt($payload, "/timeoutMs"));
+    def r as os.BytesResult init runFor($script, $dir, $argv, json.asInt($payload, "/timeoutMs"));
     def ms as int init nowMs() - $started;
     if ($r.exitCode != 0) {
         throw Error{
@@ -306,29 +378,25 @@ func progress(acc as json.Value) {
 
 # --- helpers --------------------------------------------------------------------
 
-# The command line that runs argv in a session and process group of its own, in
-# `dir`, with only the PASSED_ENV variables. setsid execs in place (a spawned child
-# is no group leader), so the process's pid is also its group's id.
-func command(dir as string, argv as list of string) {
-    def out as list of string init ["setsid", "env", "-i", "-C", $dir];
+# How a program is started: in `dir`, leading a process group of its own, with only
+# the PASSED_ENV variables.
+func spawnOptions(dir as string) {
+    def env as map of string to string;
     for (def name in PASSED_ENV) {
         if (os.hasEnv($name)) {
-            $out[] = $name + "=" + os.getEnv($name);
+            $env[$name] = os.getEnv($name);
         } elseif ($name == "PATH") {
-            $out[] = "PATH=" + DEFAULT_PATH;
+            $env[$name] = DEFAULT_PATH;
         }
     }
-    for (def a in $argv) {
-        $out[] = $a;
-    }
-    return $out;
+    return os.SpawnOptions{dir: $dir, env: $env, cleanEnv: true, group: true};
 }
 
-# Run a command, waiting at most timeoutMs (0: no limit). A run past it, or a wait
+# Run argv in dir, waiting at most timeoutMs (0: no limit). A run past it, or a wait
 # that fails, stops the process group; so does the end of every run, for children
 # left behind.
-func runFor(script as string, cmd as list of string, timeoutMs as int) {
-    def p as os.Process init os.spawn($cmd);
+func runFor(script as string, dir as string, argv as list of string, timeoutMs as int) {
+    def p as os.Process init os.spawnWith($argv, spawnOptions($dir));
     def r as os.BytesResult;
     def late as bool init false;
     try {
@@ -355,7 +423,7 @@ func runFor(script as string, cmd as list of string, timeoutMs as int) {
             message: "exec: " + $script + " ran past its {$timeoutMs} ms timeout" + $note
         };
     }
-    signalGroup($p, "KILL");
+    os.signal($p, "kill");
     os.release($p);
     return $r;
 }
@@ -363,12 +431,12 @@ func runFor(script as string, cmd as list of string, timeoutMs as int) {
 # Stop a process group: SIGTERM, GRACE_MS to go, then SIGKILL; then SIGKILL again for
 # what the leader left behind. Whether the process is gone (its handle released).
 func stop(p as os.Process) {
-    signalGroup($p, "TERM");
+    os.signal($p, "term");
     if (not exited($p, GRACE_MS)) {
-        signalGroup($p, "KILL");
+        os.signal($p, "kill");
     }
     def gone as bool init exited($p, KILL_WAIT_MS);
-    signalGroup($p, "KILL");
+    os.signal($p, "kill");
     if ($gone) {
         os.release($p);
     }
@@ -389,20 +457,56 @@ func exited(p as os.Process, ms as int) {
     return $done;
 }
 
-# Send a signal to the process group led by p. A group already gone is no error.
-func signalGroup(p as os.Process, signal as string) {
-    os.run(["kill", "-s", $signal, "--", "-{$p.pid}"]);
+# The args option: a list of strings, or a string for parseArgs; none when absent.
+func argsOption(spec as json.Value) {
+    if (not kind.hasOption($spec, "args")) {
+        return [];
+    }
+    def t as string init json.typeOf($spec, "/args");
+    if ($t == "string") {
+        return parseArgs(json.asString($spec, "/args"));
+    }
+    if ($t != "list") {
+        throw Error{
+            kind: "value",
+            message: "exec: option args must be a string or a list of strings"
+        };
+    }
+    def n as int init json.length($spec, "/args");
+    if ($n > MAX_ARGS) {
+        tooMany($n);
+    }
+    def out as list of string;
+    for (def i in 0..$n) {
+        if (json.typeOf($spec, "/args/{$i}") != "string") {
+            throw Error{kind: "value", message: "exec: option args must be a list of strings"};
+        }
+        $out[] = json.asString($spec, "/args/{$i}");
+    }
+    return checkedArgs($out);
 }
 
-func splitArgs(text as string) {
-    def out as list of string;
-    def flat as string init strings.replace(strings.replace($text, "\t", " "), "\n", " ");
-    for (def a in strings.split($flat, " ")) {
-        if ($a != "") {
-            $out[] = $a;
-        }
+# Arguments within MAX_ARGS and MAX_ARGS_BYTES, none holding a NUL (which an
+# argument cannot carry).
+func checkedArgs(args as list of string) {
+    if (len($args) > MAX_ARGS) {
+        tooMany(len($args));
     }
-    return $out;
+    def total as int init 0;
+    for (def a in $args) {
+        if (strings.contains($a, "\0")) {
+            throw Error{kind: "value", message: "exec: args: an argument cannot hold a NUL"};
+        }
+        $total = $total + encoding.lenBytes($a);
+    }
+    if ($total > MAX_ARGS_BYTES) {
+        throw Error{kind: "limit", message: "exec: args: {$total} bytes, at most {MAX_ARGS_BYTES}"};
+    }
+    return $args;
+}
+
+func tooMany(n as int) {
+    throw Error{kind: "limit", message: "exec: args: {$n} arguments, at most {MAX_ARGS}"};
 }
 
 # Output as text; bytes that are not UTF-8 are refused rather than mangled.

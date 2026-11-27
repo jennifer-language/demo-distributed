@@ -53,7 +53,7 @@ A *kind* is the code for one type of job. Four come with it:
 | `wordcount` | `input` (a text file, upload it with `-f`), `top` | counts the words in a slice of whole lines | moving data to the workers; a large merge |
 | `pi` | `start`, `digits` (0: endless) | hexadecimal digits of pi from a position (Bailey-Borwein-Plouffe) | pure computation, tiny payloads, no overhead |
 | `sleep` | `seconds` or `ms`, `tasks` (0: endless) | waits | a steady, known workload for trying things out |
-| `exec` | `script`, `tasks`, `args`, `timeout` | runs a program from the worker's exec directory, in its own process group, with a minimal environment | real programs; only workers started with `--exec-dir` serve it |
+| `exec` | `script`, `tasks`, `args` (shell-like quoting, or a JSON list), `timeout` | runs a program from the worker's exec directory, in its own process group, with a minimal environment | real programs; only workers started with `--exec-dir` serve it |
 
 The computing kinds' results are checked against a run in one process
 (`distributed local`): the distributed result must be identical.

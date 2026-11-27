@@ -57,9 +57,9 @@ $b = store.save($b, state.snapshot($s), $now);    # then the snapshot
 `flush` appends each job's pending output (what its merges emitted since the last
 flush) to `output.txt`, fsyncs it, and records the bytes written in the job
 (`outputBytes`); it writes `result.json` for jobs that finished (beside it, fsynced,
-then renamed). `save` replaces `state.json` the same way (flatdb). So the files are on
-disk before the snapshot that counts them. The directory entries are not fsynced:
-the `fs` library has no handle on a directory.
+then renamed, then the directory fsynced). `save` replaces `state.json` the same way
+(flatdb). A new `output.txt` has its directory fsynced too. So the files, and their
+directory entries, are on disk before the snapshot that counts them.
 
 `flatdb` also refuses to save over a `state.json` that changed since it was read, so
 a second master started on the same data directory stops at its first save instead

@@ -143,7 +143,10 @@ over both sides' random nonces and the connection's role (worker, slot, client; 
 [protocol.md](protocol.md)); the secret is never sent, and a proof taken from one
 connection is useless on another. A worker or `submit` with a token sends nothing
 past its opening to a master that does not prove it: a worker given `--master`
-stops with status 1, one using discovery skips that answer and looks again. The
+stops with status 1, one using discovery skips that answer and looks again.
+Discovery is authenticated too: each query carries a fresh nonce, the master's offer
+an HMAC over it and its port, and a worker or `submit` with a token ignores offers
+without a valid one, so a host without the secret cannot answer first. The
 traffic is not encrypted: payloads, results and uploads travel in the clear. Run it
 on a network you trust, or tunnel it.
 
@@ -153,28 +156,33 @@ executed as code, with one deliberate exception: `exec` runs programs, but only
 programs in the directory the worker was started with (`--exec-dir`), named by a
 bare file name (no `/`, no leading dot). Whoever starts the worker decides what may
 run there; put only programs in that directory that are safe to run with any task
-index and with the `args` a job may pass. A worker without `--exec-dir` does not run
-`exec` at all.
+index and with the `args` a job may pass (at most 256 arguments, 64 KiB in all). A
+worker without `--exec-dir` does not run `exec` at all.
 
-An `exec` program runs in the exec directory, in its own session and process group
-(`setsid`), with only `PATH`, `HOME` and `LANG` from the worker's environment;
+An `exec` program runs in the exec directory, as the leader of its own process
+group, with only `PATH`, `HOME` and `LANG` from the worker's environment;
 `DISTRIBUTED_TOKEN` never reaches it. At its timeout the group gets SIGTERM, 2 s
-later SIGKILL. Workers serving `exec` need util-linux `setsid` and GNU `env` 8.28+.
+later SIGKILL, and children the program started go with it. A child that leaves
+the group (`setsid`) is out of reach.
 A job's output is readable by any client holding the token: do not print secrets.
 
 Frames are capped (4 MiB, 64 MiB for uploads) and checked before they are read; a
 result over the cap fails its task with error kind `limit`. The master holds at most
-4096 connections (more are closed, logged with kind `limit`), closes slot and client
-connections idle for 2 minutes and control connections silent for 5 heartbeats, and
-pauses after a failing accept. Workers and `submit` give up on an answer after 40 s.
+4096 connections (more are closed, logged with kind `limit`). Of those, at most 256
+may be in their opening (not yet proved), 64 from one address; past that the oldest
+such connection is closed (logged with kind `limit`), so a flood of idle connections
+cannot keep out a peer that proves itself at once. The master closes slot and client
+connections idle for 2 minutes, control connections silent for 5 heartbeats, and a
+connection whose peer does not take a message within 30 s; it pauses after a
+failing accept. Workers and `submit` give up on an answer after 40 s.
 
 ## When something looks wrong
 
 | Symptom | Likely cause |
 |---|---|
-| a worker logs "looking for a master" for ever | broadcast does not reach the master: give `--master` |
+| a worker logs "looking for a master" for ever | broadcast does not reach the master: give `--master`; or, with a token, the master has another or none (its offers are ignored) |
 | a worker is refused | different token, or a different protocol version (mixed builds) |
-| a worker or `submit` logs "the master did not prove the token" | different token, a master without one, or something else answering discovery |
+| a worker or `submit` logs "the master did not prove the token" | different token, or a master without one |
 | a worker joins but gets no tasks | the master runs none of its kinds in the same version (`QUEUES` on the screen), or the node is paused |
 | a job stays Queued while slots are free | the free slots belong to nodes not serving its kind |
 | a job stays Queued while all slots are busy | it gets the next free slot of its priority level; running tasks are not interrupted |

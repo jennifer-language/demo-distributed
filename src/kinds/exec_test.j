@@ -155,6 +155,49 @@ func testRejectsBadOptions() {
     testing.assertThrowsArgs("beginWith", ['{"script": "a.sh", "timeout": "999999"}'], "value");
 }
 
+func testArgsSplitLikeAShell() {
+    testing.assertEqual(parseArgs(""), []);
+    testing.assertEqual(parseArgs("  a  b\tc\n"), ["a", "b", "c"]);
+    testing.assertEqual(parseArgs("\"two words\" 'it is' x"), ["two words", "it is", "x"]);
+    testing.assertEqual(parseArgs("a\\ b '' \"\""), ["a b", "", ""]);
+    testing.assertEqual(
+        parseArgs("\"say \\\"hi\\\" \\\\ \\n\" '\\x' \\\\"),
+        ['say "hi" \ \n', '\x', '\']);
+    testing.assertEqual(parseArgs('pre"mid dle"post'), ["premid dlepost"]);
+    testing.assertEqual(parseArgs("ü'ñ ï'"), ["üñ ï"]);
+}
+
+func testArgsAreStrict() {
+    testing.assertThrowsArgs("parseArgs", ['"open'], "value");
+    testing.assertThrowsArgs("parseArgs", ["'open"], "value");
+    testing.assertThrowsArgs("parseArgs", ['tail\'], "value");
+    testing.assertThrowsArgs("parseArgs", [strings.replicate("a ", MAX_ARGS + 1)], "limit");
+    testing.assertThrowsArgs("parseArgs", [strings.replicate("a", MAX_ARGS_BYTES + 1)], "limit");
+    testing.assertEqual(len(parseArgs(strings.replicate("a ", MAX_ARGS))), MAX_ARGS);
+    testing.assertThrowsArgs("beginWith", ['{"script": "a.sh", "args": 3}'], "value");
+    testing.assertThrowsArgs("beginWith", ['{"script": "a.sh", "args": ["a", 1]}'], "value");
+    testing.assertThrowsArgs("beginWith", ['{"script": "a.sh", "args": ["a\u0000"]}'], "value");
+    def many as list of string;
+    for (def i in 0..MAX_ARGS + 1) {
+        $many[] = "x";
+    }
+    def spec as json.Value init json.set(json.map({"script": "a.sh"}), "/args", json.list($many));
+    testing.assertThrowsArgs("begin", [$spec], "limit");
+}
+
+func testArgsMayHoldSpaces() {
+    def dir as string init makeExecDir();
+    defer dropExecDir($dir);
+    def listed as kind.LocalRun init kind.runLocal(
+        define(),
+        opts('{"script": "echo.sh", "args": ["a  b", "c d"]}'),
+        0,
+        0);
+    testing.assertEqual($listed.output, "task 0 of 1 a  b c d\n");
+    def spec as json.Value init json.set(json.map({"script": "echo.sh"}), "/args", "'a  b' c\\ d");
+    testing.assertEqual(kind.runLocal(define(), $spec, 0, 0).output, "task 0 of 1 a  b c d\n");
+}
+
 func testEndless() {
     def b as kind.Begun init begin(opts('{"script": "a.sh", "tasks": "0"}'));
     def batch as kind.Batch init plan(json.map(), $b.cursor, 0);

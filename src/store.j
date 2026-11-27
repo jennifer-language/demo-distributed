@@ -250,10 +250,15 @@ export func appendOutput(b as Backend, jobId as string, text as string) {
         when Flat(f) {
             fs.mkdirAll(jobDir($f.dir, $jobId));
             def p as string init path.join(jobDir($f.dir, $jobId), OUTPUT_FILE);
+            def created as bool init not fs.exists($p);
             def out as fs.File init fs.open($p, "append");
             defer fs.close($out);
             fs.writeString($out, $text);
             fs.sync($out);
+            if ($created) {
+                # A new file's directory entry must survive a crash too.
+                fs.syncDir(jobDir($f.dir, $jobId));
+            }
         }
         when Redis(r) { notYet($r.address); }
     }
@@ -545,8 +550,8 @@ func isJobId(s as string) {
         strings.trimSet($s[1..], "0123456789") == "";
 }
 
-# Replace a file in one step: write beside it, fsync, then rename over it. (The
-# directory entry is not fsynced: the fs library has no handle on a directory.)
+# Replace a file in one step: write beside it, fsync, rename over it, then fsync the
+# directory so the rename survives a crash.
 func writeAtomic(p as string, data as bytes) {
     def tmp as string init $p + ".tmp";
     def f as fs.File init fs.open($tmp, "write");
@@ -554,4 +559,5 @@ func writeAtomic(p as string, data as bytes) {
     fs.sync($f);
     fs.close($f);
     fs.rename($tmp, $p);
+    fs.syncDir(path.dir($p));
 }
