@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * Persistence for the master: where its state survives a restart, and where each
@@ -130,7 +130,7 @@ export def struct Pacer {
  * @return {Backend} the backend
  * @throws {Error} kind "store" when the directory cannot be created or read
  */
-export func flat(dir as string) {
+export func flat(dir as string) as Backend {
     if ($dir == "") {
         fail("the data directory must not be empty");
     }
@@ -157,7 +157,7 @@ export func flat(dir as string) {
  * @param address {string} the server, `host:port`
  * @return {Backend} the backend
  */
-export func redis(address as string) {
+export func redis(address as string) as Backend {
     return Backend.Redis{address: $address};
 }
 
@@ -166,7 +166,7 @@ export func redis(address as string) {
  * @param b {Backend} the backend
  * @return {string} the description
  */
-export func describe(b as Backend) {
+export func describe(b as Backend) as string {
     match ($b) {
         when Flat(f) { return "flat:" + $f.dir; }
         when Redis(r) { return "redis:" + $r.address; }
@@ -181,7 +181,7 @@ export func describe(b as Backend) {
  * @return {Loaded} what was found
  * @throws {Error} kind "store" for a state file that is not a snapshot
  */
-export func load(b as Backend) {
+export func load(b as Backend) as Loaded {
     match ($b) {
         when Flat(f) {
             if (not flatdb.has($f.db, "/format")) {
@@ -208,7 +208,7 @@ export func load(b as Backend) {
  * @return {Backend} the backend, to thread
  * @throws {Error} kind "store" when another process changed the state file, or a write fails
  */
-export func save(b as Backend, snapshot as json.Value, now as int) {
+export func save(b as Backend, snapshot as json.Value, now as int) as Backend {
     match ($b) {
         when Flat(f) {
             def db as flatdb.DB init flatdb.set(
@@ -245,7 +245,7 @@ export func save(b as Backend, snapshot as json.Value, now as int) {
  * @param text {string} the text
  * @throws {Error} kind "store" for an invalid job id
  */
-export func appendOutput(b as Backend, jobId as string, text as string) {
+export func appendOutput(b as Backend, jobId as string, text as string) as null {
     match ($b) {
         when Flat(f) {
             fs.mkdirAll(jobDir($f.dir, $jobId));
@@ -270,7 +270,7 @@ export func appendOutput(b as Backend, jobId as string, text as string) {
  * @param jobId {string} the job
  * @return {string} the output, "" when there is none
  */
-export func readOutput(b as Backend, jobId as string) {
+export func readOutput(b as Backend, jobId as string) as string {
     match ($b) {
         when Flat(f) {
             def p as string init path.join(jobDir($f.dir, $jobId), OUTPUT_FILE);
@@ -289,7 +289,7 @@ export func readOutput(b as Backend, jobId as string) {
  * @param jobId {string} the job
  * @return {int} the size, 0 when there is none
  */
-export func outputSize(b as Backend, jobId as string) {
+export func outputSize(b as Backend, jobId as string) as int {
     match ($b) {
         when Flat(f) {
             def p as string init path.join(jobDir($f.dir, $jobId), OUTPUT_FILE);
@@ -310,7 +310,7 @@ export func outputSize(b as Backend, jobId as string) {
  * @param size {int} the length to keep
  * @throws {Error} kind "store" when the output is shorter than `size` (lost output)
  */
-export func truncateOutput(b as Backend, jobId as string, size as int) {
+export func truncateOutput(b as Backend, jobId as string, size as int) as null {
     def have as int init outputSize($b, $jobId);
     if ($have == $size) {
         return;
@@ -334,7 +334,7 @@ export func truncateOutput(b as Backend, jobId as string, size as int) {
  * @param jobId {string} the job
  * @param result {json.Value} the result
  */
-export func writeResult(b as Backend, jobId as string, result as json.Value) {
+export func writeResult(b as Backend, jobId as string, result as json.Value) as null {
     match ($b) {
         when Flat(f) {
             fs.mkdirAll(jobDir($f.dir, $jobId));
@@ -352,7 +352,7 @@ export func writeResult(b as Backend, jobId as string, result as json.Value) {
  * @param jobId {string} the job
  * @return {bool} true when stored
  */
-export func hasResult(b as Backend, jobId as string) {
+export func hasResult(b as Backend, jobId as string) as bool {
     match ($b) {
         when Flat(f) { return fs.exists(path.join(jobDir($f.dir, $jobId), RESULT_FILE)); }
         when Redis(r) { notYet($r.address); }
@@ -366,7 +366,7 @@ export func hasResult(b as Backend, jobId as string) {
  * @return {json.Value} the result
  * @throws {Error} kind "store" when there is none
  */
-export func readResult(b as Backend, jobId as string) {
+export func readResult(b as Backend, jobId as string) as json.Value {
     if (not hasResult($b, $jobId)) {
         fail("job " + $jobId + " has no stored result");
     }
@@ -385,7 +385,7 @@ export func readResult(b as Backend, jobId as string) {
  * @param jobId {string} the job
  * @return {string} the directory
  */
-export func inputDir(b as Backend, jobId as string) {
+export func inputDir(b as Backend, jobId as string) as string {
     match ($b) {
         when Flat(f) {
             def d as string init path.join(jobDir($f.dir, $jobId), INPUT_DIR);
@@ -405,7 +405,7 @@ export func inputDir(b as Backend, jobId as string) {
  * @param s {state.State} the state
  * @return {state.State} the state, outboxes emptied
  */
-export func flush(b as Backend, s as state.State) {
+export func flush(b as Backend, s as state.State) as state.State {
     for (def id in $s.jobOrder) {
         if ($s.jobs[$id].outbox != "") {
             def text as string init $s.jobs[$id].outbox;
@@ -436,7 +436,7 @@ export func recover(
     b as Backend,
     limits as state.Limits,
     kinds as map of string to kind.Kind,
-    now as int) {
+    now as int) as state.State {
     def found as Loaded init load($b);
     def s as state.State;
     if ($found.found) {
@@ -487,7 +487,7 @@ func moveStale(b as Backend, issued as int, now as int) {
  * @param intervalMs {int} the least time between two saves, >= 1
  * @return {Pacer} the pacer, clean
  */
-export func pacer(intervalMs as int) {
+export func pacer(intervalMs as int) as Pacer {
     if ($intervalMs < 1) {
         fail("the save interval must be at least 1 ms");
     }
@@ -499,7 +499,7 @@ export func pacer(intervalMs as int) {
  * @param p {Pacer} the pacer
  * @return {Pacer} the pacer, dirty
  */
-export func touch(p as Pacer) {
+export func touch(p as Pacer) as Pacer {
     $p.dirty = true;
     return $p;
 }
@@ -510,7 +510,7 @@ export func touch(p as Pacer) {
  * @param now {int} the time, ms
  * @return {bool} true when due
  */
-export func due(p as Pacer, now as int) {
+export func due(p as Pacer, now as int) as bool {
     return $p.dirty and $now - $p.lastMs >= $p.intervalMs;
 }
 
@@ -520,7 +520,7 @@ export func due(p as Pacer, now as int) {
  * @param now {int} the time, ms
  * @return {Pacer} the pacer, clean
  */
-export func saved(p as Pacer, now as int) {
+export func saved(p as Pacer, now as int) as Pacer {
     $p.dirty = false;
     $p.lastMs = $now;
     return $p;

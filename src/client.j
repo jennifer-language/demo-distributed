@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -69,7 +69,7 @@ export def const CONNECT_MS as int init 10000;
  * @throws {Error} kind "client" when the master refuses or does not prove the
  *     secret; `net` errors when unreachable
  */
-export func connect(address as string, secret as string) {
+export func connect(address as string, secret as string) as net.Conn {
     return connectWithin($address, $secret, CONNECT_MS);
 }
 
@@ -116,7 +116,7 @@ export func submit(
     kindName as string,
     priority as int,
     spec as json.Value,
-    files as json.Value) {
+    files as json.Value) as string {
     def m as proto.Msg init wire.request(
         $conn,
         proto.Msg.Submit{kind: $kindName, priority: $priority, spec: $spec, files: $files},
@@ -136,7 +136,7 @@ export func submit(
  * @return {JobReport} the report
  * @throws {Error} kind "client" for an unknown job
  */
-export func query(conn as net.Conn, jobId as string) {
+export func query(conn as net.Conn, jobId as string) as JobReport {
     def m as proto.Msg init wire.request(
         $conn,
         proto.Msg.Query{jobId: $jobId},
@@ -165,7 +165,7 @@ export func query(conn as net.Conn, jobId as string) {
  * @param r {JobReport} the report
  * @return {bool} true while open
  */
-export func isOpen(r as JobReport) {
+export func isOpen(r as JobReport) as bool {
     return $r.status == "Queued" or $r.status == "Running";
 }
 
@@ -176,7 +176,7 @@ export func isOpen(r as JobReport) {
  * @param intervalMs {int} the time between two questions
  * @return {JobReport} the final report
  */
-export func waitFor(conn as net.Conn, jobId as string, intervalMs as int) {
+export func waitFor(conn as net.Conn, jobId as string, intervalMs as int) as JobReport {
     def r as JobReport init query($conn, $jobId);
     while (isOpen($r)) {
         time.sleep(time.fromMilliseconds($intervalMs));
@@ -191,7 +191,7 @@ export func waitFor(conn as net.Conn, jobId as string, intervalMs as int) {
  * @return {string} the text
  * @throws {Error} kind "client" for a file that is missing or not UTF-8 text
  */
-export func readUpload(p as string) {
+export func readUpload(p as string) as string {
     if (not fs.isFile($p)) {
         fail("no file " + $p);
     }
@@ -218,7 +218,7 @@ export func readUpload(p as string) {
  * @param c {config.SubmitConfig} the configuration
  * @return {int} the exit status: 0 once submitted (with `wait`: once finished), 1 otherwise
  */
-export func main(c as config.SubmitConfig) {
+export func main(c as config.SubmitConfig) as int {
     def code as int init 1;
     try {
         $code = submitAndFollow($c);

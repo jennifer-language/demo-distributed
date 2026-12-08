@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The `wordcount` kind: word frequencies of a text, map-reduce style.
@@ -95,7 +95,7 @@ export def struct WordCount {
  * The kind, for registering.
  * @return {kind.Kind} the `wordcount` kind
  */
-export func define() {
+export func define() as kind.Kind {
     return kind.Kind{
         name: "wordcount",
         version: "1.0.0",
@@ -115,7 +115,7 @@ export func define() {
  * @param text {string} the text
  * @return {map of string to int} occurrences per lowercase word, in first-seen order
  */
-export func countWords(text as string) {
+export func countWords(text as string) as map of string to int {
     def counts as map of string to int;
     for (def m in regex.findAll(WORD_PATTERN, strings.lower($text))) {
         if (maps.has($counts, $m.text)) {
@@ -133,7 +133,7 @@ export func countWords(text as string) {
  * @param n {int} how many to return at most
  * @return {list of WordCount} the top `n`
  */
-export func top(counts as map of string to int, n as int) {
+export func top(counts as map of string to int, n as int) as list of WordCount {
     def best as list of WordCount;
     if ($n <= 0) {
         return $best;

@@ -30,7 +30,7 @@ Create `src/kinds/primes.j`. A kind module exports one function, `define`, which
 returns the kind:
 
 ```jennifer
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The `primes` kind: how many primes there are below a number.
@@ -268,7 +268,7 @@ A test file next to the module (`src/kinds/primes_test.j`) sees its private
 functions too:
 
 ```jennifer
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 use testing;
 

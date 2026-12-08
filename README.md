@@ -32,7 +32,7 @@ refused.
 
 ## Requirements
 
-Jennifer 0.28.0 or later (a 0.28.0 development build works), the full `jennifer`
+Jennifer 0.29.0 or later (a development build works), the full `jennifer`
 binary (networking is not available on `jennifer-tiny`).
 
 ## Demo walkthrough

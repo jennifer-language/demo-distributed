@@ -62,7 +62,7 @@ hand-off between "planned" and "result" moves to Redis.
 A module beside the scheduler, `src/redisqueue.j`:
 
 ```jennifer
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 use json;

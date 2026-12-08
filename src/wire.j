@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -26,7 +26,7 @@ import "./proto.j" as proto;
  * @param maxBytes {int} the cap on the frame body
  * @throws {Error} kind "limit" for a message over the cap; the `net` errors of a write
  */
-export func send(conn as net.Conn, m as proto.Msg, maxBytes as int) {
+export func send(conn as net.Conn, m as proto.Msg, maxBytes as int) as null {
     net.writeBytes($conn, proto.frame($m, $maxBytes));
 }
 
@@ -39,7 +39,7 @@ export func send(conn as net.Conn, m as proto.Msg, maxBytes as int) {
  * @param waitMs {int} the longest the write may take, in milliseconds (at least 1)
  * @throws {Error} as `send`; kind "timeout" when the peer did not take it in time
  */
-export func sendWithin(conn as net.Conn, m as proto.Msg, maxBytes as int, waitMs as int) {
+export func sendWithin(conn as net.Conn, m as proto.Msg, maxBytes as int, waitMs as int) as null {
     net.setWriteDeadline($conn, $waitMs);
     send($conn, $m, $maxBytes);
     net.setWriteDeadline($conn, 0);
@@ -53,7 +53,7 @@ export func sendWithin(conn as net.Conn, m as proto.Msg, maxBytes as int, waitMs
  * @throws {Error} kind "closed" when the peer closes, "timeout" past a read deadline,
  *     "limit" for a frame over the cap, "proto" for a malformed one
  */
-export func receive(conn as net.Conn, maxBytes as int) {
+export func receive(conn as net.Conn, maxBytes as int) as proto.Msg {
     def n as int init proto.bodyLength(net.readN($conn, proto.HEADER_BYTES), $maxBytes);
     return proto.decode(net.readN($conn, $n));
 }
@@ -65,7 +65,7 @@ export func receive(conn as net.Conn, maxBytes as int) {
  * @param maxBytes {int} the cap on either frame
  * @return {proto.Msg} the answer
  */
-export func ask(conn as net.Conn, m as proto.Msg, maxBytes as int) {
+export func ask(conn as net.Conn, m as proto.Msg, maxBytes as int) as proto.Msg {
     send($conn, $m, $maxBytes);
     return receive($conn, $maxBytes);
 }
@@ -79,7 +79,7 @@ export func ask(conn as net.Conn, m as proto.Msg, maxBytes as int) {
  * @return {proto.Msg} the message
  * @throws {Error} as `receive`; kind "timeout" when nothing whole arrived in time
  */
-export func receiveWithin(conn as net.Conn, maxBytes as int, waitMs as int) {
+export func receiveWithin(conn as net.Conn, maxBytes as int, waitMs as int) as proto.Msg {
     net.setReadDeadline($conn, $waitMs);
     def m as proto.Msg init receive($conn, $maxBytes);
     net.setReadDeadline($conn, 0);
@@ -96,7 +96,7 @@ export func receiveWithin(conn as net.Conn, maxBytes as int, waitMs as int) {
  * @return {proto.Msg} the answer
  * @throws {Error} as `send` and `receiveWithin`
  */
-export func request(conn as net.Conn, m as proto.Msg, maxBytes as int, waitMs as int) {
+export func request(conn as net.Conn, m as proto.Msg, maxBytes as int, waitMs as int) as proto.Msg {
     send($conn, $m, $maxBytes);
     return receiveWithin($conn, $maxBytes, $waitMs);
 }
@@ -113,7 +113,7 @@ export func request(conn as net.Conn, m as proto.Msg, maxBytes as int, waitMs as
  * @throws {Error} kind "auth" for a `Welcome` without the right proof; "proto" when
  *     the first message is no `Challenge`; the errors of `receiveWithin`
  */
-export func open(conn as net.Conn, opening as proto.Msg, secret as string) {
+export func open(conn as net.Conn, opening as proto.Msg, secret as string) as proto.Msg {
     def first as proto.Msg init receiveWithin($conn, proto.MAX_FRAME, proto.OPENING_MS);
     def masterNonce as string init "";
     match ($first) {
@@ -156,7 +156,7 @@ export func open(conn as net.Conn, opening as proto.Msg, secret as string) {
  * may already be gone.
  * @param conn {net.Conn} the connection
  */
-export func closeQuietly(conn as net.Conn) {
+export func closeQuietly(conn as net.Conn) as null {
     try {
         net.close($conn);
     } catch (e) {

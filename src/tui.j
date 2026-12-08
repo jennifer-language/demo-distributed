@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The master's terminal UI, pure: drawing the state into a `screen.Buffer`, and
@@ -103,7 +103,7 @@ export def struct Step {
  * The UI state at start: the job list focused, nothing selected yet.
  * @return {Ui} the state
  */
-export func initial() {
+export func initial() as Ui {
     return Ui{focus: "jobs", job: -1, node: 0, confirm: none(), message: ""};
 }
 
@@ -114,7 +114,7 @@ export func initial() {
  * @param s {state.State} the master's state (for what is selected)
  * @return {Step} the new UI state and any action
  */
-export func onKey(ui as Ui, k as screen.Key, s as state.State) {
+export func onKey(ui as Ui, k as screen.Key, s as state.State) as Step {
     $ui = clamp($ui, $s);
     def ch as string init $k.char;
     if ($ui.confirm.verb != "") {
@@ -173,7 +173,7 @@ export func draw(
     info as Info,
     notes as map of string to string,
     rows as int,
-    cols as int) {
+    cols as int) as screen.Buffer {
     $ui = clamp($ui, $s);
     def spans as list of screen.Span;
     def c as state.Counts init state.counts($s);
@@ -255,7 +255,7 @@ export func draw(
  * @param ms {int} milliseconds
  * @return {string} the duration
  */
-export func ago(ms as int) {
+export func ago(ms as int) as string {
     def sec as int init math.max(0, $ms) // 1000;
     if ($sec < 60) {
         return "{$sec}s";
@@ -285,7 +285,7 @@ func two(n as int) {
  * @param rows {int} the terminal's rows
  * @return {list of string} job ids
  */
-export func visibleJobs(s as state.State, ui as Ui, rows as int) {
+export func visibleJobs(s as state.State, ui as Ui, rows as int) as list of string {
     $ui = clamp($ui, $s);
     def size as int init jobLines($rows, len($s.kinds));
     def first as int init window(len($s.jobOrder), $ui.job, $size);
@@ -441,7 +441,7 @@ func kindHeader() {
  * @param st {state.KindStats} its measurements
  * @return {string} the row
  */
-export func kindRow(name as string, st as state.KindStats) {
+export func kindRow(name as string, st as state.KindStats) as string {
     if ($st.tasks == 0) {
         return io.sprintf("%s|pad=12|align=left%d|pad=8", $name, 0);
     }

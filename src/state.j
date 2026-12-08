@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # Every mutation here is a builder taking the state and returning it, threaded by
 # the one caller that owns the state (`$s = state.grant($s, ...);` inside a
 # function, which updates in place); lint's accumulator check does not apply.
@@ -373,7 +373,7 @@ export def struct State {
  *     priority level per ten minutes of waiting, window 2 per slot (at least 2), 2 s
  *     tasks, 1000 open jobs, 1000 ended jobs and 100 gone nodes kept
  */
-export func defaults() {
+export func defaults() as Limits {
     return Limits{
         heartbeatMs: 2000,
         leaseMs: 10000,
@@ -397,7 +397,7 @@ export func defaults() {
  * @return {State} the state
  * @throws {Error} kind "state" for a limit out of range
  */
-export func create(limits as Limits, kinds as map of string to kind.Kind) {
+export func create(limits as Limits, kinds as map of string to kind.Kind) as State {
     if ($limits.heartbeatMs < 1 or $limits.leaseMs <= $limits.heartbeatMs or
         $limits.nodeTimeoutMs <= $limits.heartbeatMs or $limits.maxAttempts < 1 or
         $limits.agingMs < 0 or $limits.minWindow < 1 or $limits.windowPerSlot < 1 or
@@ -444,7 +444,7 @@ export func create(limits as Limits, kinds as map of string to kind.Kind) {
  * @param s {State} the state
  * @return {string} the id
  */
-export func nextJobId(s as State) {
+export func nextJobId(s as State) as string {
     def n as int init $s.nextJob + 1;
     return "j{$n}";
 }
@@ -454,7 +454,7 @@ export func nextJobId(s as State) {
  * @param s {State} the state
  * @return {string} the id
  */
-export func nextNodeId(s as State) {
+export func nextNodeId(s as State) as string {
     def n as int init $s.nextNode + 1;
     return "n{$n}";
 }
@@ -466,7 +466,7 @@ export func nextNodeId(s as State) {
  * @return {Job} the job
  * @throws {Error} kind "state" for an unknown id
  */
-export func job(s as State, id as string) {
+export func job(s as State, id as string) as Job {
     if (not maps.has($s.jobs, $id)) {
         fail("unknown job " + $id);
     }
@@ -480,7 +480,7 @@ export func job(s as State, id as string) {
  * @return {Node} the node
  * @throws {Error} kind "state" for an unknown id
  */
-export func node(s as State, id as string) {
+export func node(s as State, id as string) as Node {
     if (not maps.has($s.nodes, $id)) {
         fail("unknown node " + $id);
     }
@@ -494,7 +494,7 @@ export func node(s as State, id as string) {
  * @return {Task} the task
  * @throws {Error} kind "state" when no such task is open
  */
-export func openTask(s as State, id as string) {
+export func openTask(s as State, id as string) as Task {
     if (not isOpenTask($s, $id)) {
         fail("no open task " + $id);
     }
@@ -506,7 +506,7 @@ export func openTask(s as State, id as string) {
  * @param s {State} the state
  * @return {int} the count
  */
-export func openTaskCount(s as State) {
+export func openTaskCount(s as State) as int {
     def n as int init 0;
     for (def id in $s.tasks) {
         if ($s.tasks[$id].status != TaskStatus.Closed) {
@@ -521,7 +521,7 @@ export func openTaskCount(s as State) {
  * @param j {Job} the job
  * @return {bool} true when open
  */
-export func isOpen(j as Job) {
+export func isOpen(j as Job) as bool {
     return $j.status == JobStatus.Queued or $j.status == JobStatus.Running;
 }
 
@@ -532,7 +532,7 @@ export func isOpen(j as Job) {
  * @param refs {list of string} the worker's `name@version` references
  * @return {list of string} kind names
  */
-export func servable(s as State, refs as list of string) {
+export func servable(s as State, refs as list of string) as list of string {
     def offered as map of string to bool;
     for (def r in $refs) {
         $offered[$r] = true;
@@ -559,7 +559,7 @@ export func servable(s as State, refs as list of string) {
  * @return {string} a task id, or ""
  * @throws {Error} kind "state" for an unknown node
  */
-export func pick(s as State, nodeId as string, now as int) {
+export func pick(s as State, nodeId as string, now as int) as string {
     def n as Node init node($s, $nodeId);
     if ($n.status != NodeStatus.Active) {
         return "";
@@ -592,7 +592,7 @@ export func pick(s as State, nodeId as string, now as int) {
  * @param now {int} the time, ms
  * @return {int} the level
  */
-export func level(s as State, jobId as string, now as int) {
+export func level(s as State, jobId as string, now as int) as int {
     def p as int init $s.jobs[$jobId].priority;
     if ($s.limits.agingMs > 0) {
         def since as int init math.max($s.jobs[$jobId].submittedMs, $s.jobs[$jobId].lastLeasedMs);
@@ -642,7 +642,7 @@ func ahead(a as Rank, b as Rank) {
  * @param taskId {string} the task
  * @return {bool} true when `complete` would merge it
  */
-export func accepts(s as State, taskId as string) {
+export func accepts(s as State, taskId as string) as bool {
     if (not isOpenTask($s, $taskId)) {
         return false;
     }
@@ -668,7 +668,7 @@ export func resultError(
     nodeId as string,
     units as int,
     computeMs as int,
-    now as int) {
+    now as int) as string {
     if ($units < 0 or $units > MAX_UNITS) {
         return "units {$units} out of range 0..{MAX_UNITS}";
     }
@@ -691,7 +691,7 @@ export func resultError(
  * @param s {State} the state
  * @return {int} the count
  */
-export func openJobCount(s as State) {
+export func openJobCount(s as State) as int {
     def n as int init 0;
     for (def name in $s.order) {
         $n = $n + len($s.order[$name]);
@@ -706,7 +706,7 @@ export func openJobCount(s as State) {
  * @param slot {int} the slot
  * @return {string} a task id, or ""
  */
-export func slotTask(s as State, nodeId as string, slot as int) {
+export func slotTask(s as State, nodeId as string, slot as int) as string {
     def key as string init slotKey($nodeId, $slot);
     if (not maps.has($s.slotLeases, $key)) {
         return "";
@@ -720,7 +720,7 @@ export func slotTask(s as State, nodeId as string, slot as int) {
  * @param jobId {string} the job
  * @return {string} the text, possibly ""
  */
-export func outbox(s as State, jobId as string) {
+export func outbox(s as State, jobId as string) as string {
     return job($s, $jobId).outbox;
 }
 
@@ -732,7 +732,7 @@ export func outbox(s as State, jobId as string) {
  * @param kindName {string} the kind
  * @return {int} units per task, 0 for the kind's default
  */
-export func unitBudget(s as State, kindName as string) {
+export func unitBudget(s as State, kindName as string) as int {
     def st as KindStats init $s.stats[$kindName];
     if ($st.tasks == 0 or $st.unitsPerMs <= 0.0) {
         return 0;
@@ -757,7 +757,7 @@ export func unitBudget(s as State, kindName as string) {
  * @param kindName {string} the kind
  * @return {int} the window
  */
-export func window(s as State, kindName as string) {
+export func window(s as State, kindName as string) as int {
     def slots as int init 0;
     for (def id in $s.nodeOrder) {
         def n as Node init $s.nodes[$id];
@@ -773,7 +773,7 @@ export func window(s as State, kindName as string) {
  * @param s {State} the state
  * @return {bool} true when idle
  */
-export func isIdle(s as State) {
+export func isIdle(s as State) as bool {
     for (def id in $s.jobOrder) {
         if (isOpen($s.jobs[$id])) {
             return false;
@@ -787,7 +787,7 @@ export func isIdle(s as State) {
  * @param s {State} the state
  * @return {Counts} the totals
  */
-export func counts(s as State) {
+export func counts(s as State) as Counts {
     def c as Counts init Counts{
         jobsQueued: 0,
         jobsRunning: 0,
@@ -851,7 +851,7 @@ export func submit(
     kindName as string,
     priority as int,
     spec as json.Value,
-    now as int) {
+    now as int) as State {
     if (not maps.has($s.kinds, $kindName)) {
         fail("unknown kind " + $kindName);
     }
@@ -902,7 +902,7 @@ export func submit(
  * @param now {int} the time, ms
  * @return {State} the updated state
  */
-export func refill(s as State, now as int) {
+export func refill(s as State, now as int) as State {
     for (def name in $s.kinds) {
         $s = refillKind($s, $name, $now);
     }
@@ -918,7 +918,7 @@ export func refill(s as State, now as int) {
  * @return {State} the updated state
  * @throws {Error} kind "state" for an unknown or closed job
  */
-export func cancel(s as State, jobId as string, now as int) {
+export func cancel(s as State, jobId as string, now as int) as State {
     if (not isOpen(job($s, $jobId))) {
         fail("job " + $jobId + " is not open");
     }
@@ -939,7 +939,7 @@ export func cancel(s as State, jobId as string, now as int) {
  * @return {State} the updated state
  * @throws {Error} kind "state" for an unknown or closed job or a priority out of range
  */
-export func setPriority(s as State, jobId as string, priority as int, now as int) {
+export func setPriority(s as State, jobId as string, priority as int, now as int) as State {
     checkPriority($priority);
     def j as Job init job($s, $jobId);
     if (not isOpen($j)) {
@@ -961,7 +961,7 @@ export func setPriority(s as State, jobId as string, priority as int, now as int
  * @param written {int} the bytes written
  * @return {State} the updated state
  */
-export func markWritten(s as State, jobId as string, written as int) {
+export func markWritten(s as State, jobId as string, written as int) as State {
     job($s, $jobId);
     $s.jobs[$jobId].outbox = "";
     $s.jobs[$jobId].outputBytes = $s.jobs[$jobId].outputBytes + $written;
@@ -975,7 +975,7 @@ export func markWritten(s as State, jobId as string, written as int) {
  * @param s {State} the state
  * @return {State} the updated state
  */
-export func clear(s as State) {
+export func clear(s as State) as State {
     def endedJobs as list of string;
     for (def id in $s.jobOrder) {
         if (not isOpen($s.jobs[$id])) {
@@ -1000,7 +1000,7 @@ export func clear(s as State) {
  * @param s {State} the state
  * @return {State} the updated state
  */
-export func forget(s as State) {
+export func forget(s as State) as State {
     def endedJobs as list of string;
     def excess as int init len($s.jobOrder) - openJobCount($s) - $s.limits.keepEndedJobs;
     if ($excess > 0) {
@@ -1051,7 +1051,12 @@ export func forget(s as State) {
  * @throws {Error} kind "state" for fewer than one slot, or a name empty or longer than
  *     `MAX_NODE_NAME`
  */
-export func register(s as State, name as string, refs as list of string, slots as int, now as int) {
+export func register(
+    s as State,
+    name as string,
+    refs as list of string,
+    slots as int,
+    now as int) as State {
     if ($slots < 1) {
         fail("a node needs at least one slot");
     }
@@ -1084,7 +1089,7 @@ export func register(s as State, name as string, refs as list of string, slots a
  * @return {State} the updated state
  * @throws {Error} kind "state" for an unknown node or one already gone
  */
-export func heartbeat(s as State, nodeId as string, now as int) {
+export func heartbeat(s as State, nodeId as string, now as int) as State {
     if (node($s, $nodeId).status == NodeStatus.Gone) {
         fail("node " + $nodeId + " is gone");
     }
@@ -1107,7 +1112,7 @@ export func heartbeat(s as State, nodeId as string, now as int) {
  * @throws {Error} kind "state" for an unknown node or action, a gone node, or
  *     resuming a draining node
  */
-export func control(s as State, nodeId as string, action as string, now as int) {
+export func control(s as State, nodeId as string, action as string, now as int) as State {
     def problem as string init controlError($s, $nodeId, $action);
     if ($problem != "") {
         fail($problem);
@@ -1133,7 +1138,7 @@ export func control(s as State, nodeId as string, action as string, now as int) 
  * @param action {string} the action
  * @return {string} the reason, or ""
  */
-export func controlError(s as State, nodeId as string, action as string) {
+export func controlError(s as State, nodeId as string, action as string) as string {
     if (not maps.has($s.nodes, $nodeId)) {
         return "unknown node " + $nodeId;
     }
@@ -1167,7 +1172,12 @@ export func controlError(s as State, nodeId as string, action as string) {
  * @throws {Error} kind "state" when the task is not queued, the node is not active,
  *     or the slot does not exist or holds a task already
  */
-export func grant(s as State, taskId as string, nodeId as string, slot as int, now as int) {
+export func grant(
+    s as State,
+    taskId as string,
+    nodeId as string,
+    slot as int,
+    now as int) as State {
     def t as Task init openTask($s, $taskId);
     if ($t.status != TaskStatus.Queued) {
         fail("task " + $taskId + " is not queued");
@@ -1226,7 +1236,7 @@ export func complete(
     result as json.Value,
     units as int,
     computeMs as int,
-    now as int) {
+    now as int) as State {
     def problem as string init resultError($s, $taskId, $nodeId, $units, $computeMs, $now);
     if ($problem != "") {
         fail($problem);
@@ -1282,7 +1292,7 @@ export func reportFailure(
     nodeId as string,
     errorKind as string,
     message as string,
-    now as int) {
+    now as int) as State {
     if (not accepts($s, $taskId)) {
         return $s;
     }
@@ -1307,7 +1317,7 @@ export func reportFailure(
  * @param now {int} the time, ms
  * @return {State} the updated state
  */
-export func slotLost(s as State, nodeId as string, slot as int, now as int) {
+export func slotLost(s as State, nodeId as string, slot as int, now as int) as State {
     def id as string init slotTask($s, $nodeId, $slot);
     if ($id != "") {
         $s = retry($s, $id, "slot connection lost", $now);
@@ -1322,7 +1332,7 @@ export func slotLost(s as State, nodeId as string, slot as int, now as int) {
  * @param now {int} the time, ms
  * @return {State} the updated state
  */
-export func expire(s as State, now as int) {
+export func expire(s as State, now as int) as State {
     for (def id in $s.nodeOrder) {
         def n as Node init $s.nodes[$id];
         if ($n.status != NodeStatus.Gone and $n.lastSeenMs + $s.limits.nodeTimeoutMs < $now) {
@@ -1353,7 +1363,7 @@ export func expire(s as State, now as int) {
  * @param now {int} the time, ms
  * @return {State} the updated state
  */
-export func excuse(s as State, ms as int, now as int) {
+export func excuse(s as State, ms as int, now as int) as State {
     if ($ms <= 0) {
         return $s;
     }
@@ -1386,7 +1396,7 @@ export def const SNAPSHOT_FORMAT as int init 1;
  * @param s {State} the state
  * @return {json.Value} the snapshot
  */
-export func snapshot(s as State) {
+export func snapshot(s as State) as json.Value {
     def jobs as list of Job;
     for (def id in $s.jobOrder) {
         $jobs[] = $s.jobs[$id];
@@ -1430,7 +1440,7 @@ export func restore(
     limits as Limits,
     kinds as map of string to kind.Kind,
     doc as json.Value,
-    now as int) {
+    now as int) as State {
     def format as int init field.getInt($doc, "/format", "state");
     if ($format != SNAPSHOT_FORMAT) {
         fail("snapshot format {$format}, this build reads {SNAPSHOT_FORMAT}");
@@ -1581,7 +1591,7 @@ func optionalInt(doc as json.Value, p as string) {
  * @return {JobStatus} the status
  * @throws {Error} kind "state" for another name
  */
-export func jobStatusOf(name as string) {
+export func jobStatusOf(name as string) as JobStatus {
     match ($name) {
         when "Queued" { return JobStatus.Queued; }
         when "Running" { return JobStatus.Running; }
@@ -1598,7 +1608,7 @@ export func jobStatusOf(name as string) {
  * @return {TaskStatus} the status
  * @throws {Error} kind "state" for another name
  */
-export func taskStatusOf(name as string) {
+export func taskStatusOf(name as string) as TaskStatus {
     match ($name) {
         when "Queued" { return TaskStatus.Queued; }
         when "Leased" { return TaskStatus.Leased; }
@@ -1613,7 +1623,7 @@ export func taskStatusOf(name as string) {
  * @return {NodeStatus} the status
  * @throws {Error} kind "state" for another name
  */
-export func nodeStatusOf(name as string) {
+export func nodeStatusOf(name as string) as NodeStatus {
     match ($name) {
         when "Active" { return NodeStatus.Active; }
         when "Paused" { return NodeStatus.Paused; }

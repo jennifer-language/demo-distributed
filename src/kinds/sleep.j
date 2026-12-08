@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The `sleep` kind: tasks that do nothing for a set time. A workload with a known,
@@ -38,7 +38,7 @@ def const BATCH as int init 8;
  * The kind, for registering.
  * @return {kind.Kind} the `sleep` kind
  */
-export func define() {
+export func define() as kind.Kind {
     return kind.Kind{
         name: "sleep",
         version: "1.0.0",

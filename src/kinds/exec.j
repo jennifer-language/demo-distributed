@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: exec
 
 /**
@@ -114,7 +114,7 @@ def const NAME_START as string init "abcdefghijklmnopqrstuvwxyz" +
  * The kind, for registering.
  * @return {kind.Kind} the `exec` kind
  */
-export func define() {
+export func define() as kind.Kind {
     return kind.Kind{
         name: "exec",
         version: "1.0.0",
@@ -136,7 +136,7 @@ export func define() {
  * @param name {string} the candidate
  * @return {bool} true when allowed
  */
-export func isScriptName(name as string) {
+export func isScriptName(name as string) as bool {
     if ($name == "" or len($name) > 255) {
         return false;
     }
@@ -150,7 +150,7 @@ export func isScriptName(name as string) {
  * The exec directory of this process: `EXEC_DIR_ENV`, or "" when it has none.
  * @return {string} the directory, or ""
  */
-export func execDir() {
+export func execDir() as string {
     if (not os.hasEnv(EXEC_DIR_ENV)) {
         return "";
     }
@@ -167,7 +167,7 @@ export func execDir() {
  * @throws {Error} kind "value" for an unterminated quote or a trailing backslash;
  *     "limit" past `MAX_ARGS` arguments or `MAX_ARGS_BYTES` bytes
  */
-export func parseArgs(text as string) {
+export func parseArgs(text as string) as list of string {
     def out as list of string;
     def word as list of string;
     def inWord as bool init false;

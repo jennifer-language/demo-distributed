@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 env:
-  JENNIFER_PIN: "0.28.0"
+  JENNIFER_PIN: "0.29.0"
 
 jobs:
   check:

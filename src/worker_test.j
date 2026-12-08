@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 #
 # White-box tests for worker.j's pieces that need no master: running a task, and
@@ -225,7 +225,7 @@ func fakeControl(c as net.Conn, done as channel of bool) {
 }
 
 func beatAnswer(done as channel of bool) {
-    if (channel.len($done) > 0) {
+    if (channel.size($done) > 0) {
         return proto.Msg.Control{action: "leave"};
     }
     return proto.Msg.Ack{accepted: true};

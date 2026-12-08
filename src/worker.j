@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -94,7 +94,7 @@ def const POLL_MS as int init 100;
  * @param c {config.WorkerConfig} the configuration
  * @return {int} the exit status: 0 after a drain or leave, 1 when refused, 2 for a bad queue
  */
-export func main(c as config.WorkerConfig) {
+export func main(c as config.WorkerConfig) as int {
     os.catchSignal("int");
     os.catchSignal("term");
     os.catchSignal("usr2");
@@ -112,7 +112,7 @@ export func main(c as config.WorkerConfig) {
 export func run(
     c as config.WorkerConfig,
     kindsByName as map of string to kind.Kind,
-    lg as log.Logger) {
+    lg as log.Logger) as int {
     if ($c.execDir != "") {
         if (not fs.isDir($c.execDir)) {
             log.error($lg, "the exec directory does not exist", {"dir": $c.execDir});
@@ -197,7 +197,7 @@ export func run(
  * @param ms {int} the last pause
  * @return {int} the next
  */
-export func nextBackoff(ms as int) {
+export func nextBackoff(ms as int) as int {
     if ($ms * 2 > MAX_BACKOFF_MS) {
         return MAX_BACKOFF_MS;
     }
@@ -212,7 +212,9 @@ export func nextBackoff(ms as int) {
  * @return {map of string to kind.Kind} the kinds to run
  * @throws {Error} kind "proto" for a queue this worker does not serve
  */
-export func runnable(served as map of string to kind.Kind, queues as list of string) {
+export func runnable(
+    served as map of string to kind.Kind,
+    queues as list of string) as map of string to kind.Kind {
     def out as map of string to kind.Kind;
     for (def q in $queues) {
         if (not maps.has($served, $q)) {
@@ -235,7 +237,10 @@ export func runnable(served as map of string to kind.Kind, queues as list of str
  * @return {list of string} the kinds to serve
  * @throws {Error} kind "cli" for a kind this build lacks, or exec without a directory
  */
-export func servedKinds(requested as list of string, available as list of string, canExec as bool) {
+export func servedKinds(
+    requested as list of string,
+    available as list of string,
+    canExec as bool) as list of string {
     def out as list of string;
     if (len($requested) == 0) {
         for (def k in $available) {
@@ -752,7 +757,7 @@ func serveSlot(
  * @param maxBytes {int} the frame cap
  * @return {proto.Msg} the message to send
  */
-export func fitted(outcome as proto.Msg, taskId as string, maxBytes as int) {
+export func fitted(outcome as proto.Msg, taskId as string, maxBytes as int) as proto.Msg {
     def problem as string init "";
     try {
         proto.frame($outcome, $maxBytes);
@@ -786,7 +791,7 @@ export func execute(
     kindsByName as map of string to kind.Kind,
     taskId as string,
     kindName as string,
-    payload as json.Value) {
+    payload as json.Value) as proto.Msg {
     if (not maps.has($kindsByName, $kindName)) {
         return proto.Msg.Failed{
             taskId: $taskId,
@@ -882,7 +887,7 @@ func logFinished(lg as log.Logger, verbose as int, slot as int, outcome as proto
  * @param text {string} the text
  * @return {string} the text, or its start and "..."
  */
-export func shorten(text as string) {
+export func shorten(text as string) as string {
     if (len($text) <= SHOW_CHARS) {
         return $text;
     }

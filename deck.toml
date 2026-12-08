@@ -13,7 +13,7 @@ deck = "https://raw.githubusercontent.com/jennifer-language/demo-distributed/mai
 homepage = "https://github.com/jennifer-language/demo-distributed"
 
 [engines]
-jennifer = ">=0.28.0"
+jennifer = ">=0.29.0"
 
 [decks]
 

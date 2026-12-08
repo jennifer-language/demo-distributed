@@ -42,7 +42,7 @@ Without a network, a job runs in one process:
 ./bin/distributed local pi -o digits=96
 ```
 
-Requirements: Jennifer 0.28.0 or later, the full `jennifer` binary (networking).
+Requirements: Jennifer 0.29.0 or later, the full `jennifer` binary (networking).
 
 ## The kinds
 

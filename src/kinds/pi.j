@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The `pi` kind: hexadecimal digits of pi, computed anywhere in the expansion.
@@ -86,7 +86,7 @@ def const BATCH as int init 4;
  * The kind, for registering.
  * @return {kind.Kind} the `pi` kind
  */
-export func define() {
+export func define() as kind.Kind {
     return kind.Kind{
         name: "pi",
         version: "1.0.0",
@@ -112,7 +112,7 @@ export func define() {
  * @example
  * pi.hexDigits(0, 8)   # "243F6A88"
  */
-export func hexDigits(position as int, count as int) {
+export func hexDigits(position as int, count as int) as string {
     if ($position < 0 or $count < 1) {
         throw Error{kind: "value", message: "pi: position must be >= 0 and count >= 1"};
     }
@@ -182,7 +182,7 @@ func plan(spec as json.Value, cursor as json.Value, units as int) {
  * @param count {int} how many digits
  * @return {int} the units
  */
-export func cost(start as int, count as int) {
+export func cost(start as int, count as int) as int {
     def units as int init 0;
     def p as int init $start;
     while ($p < $start + $count) {

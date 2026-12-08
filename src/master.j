@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -172,7 +172,7 @@ export def struct Master {
  * @param c {config.MasterConfig} the configuration
  * @return {int} the exit status: 0 after a clean stop, 1 when the store fails
  */
-export func main(c as config.MasterConfig) {
+export func main(c as config.MasterConfig) as int {
     def limits as state.Limits init state.defaults();
     $limits.taskMs = $c.taskMs;
     $limits.agingMs = $c.agingS * 1000;
@@ -220,7 +220,7 @@ func runOnScreen(m as Master, c as config.MasterConfig, limits as state.Limits, 
  * @return {Master} the started master
  * @throws {Error} a `net` error when a port cannot be bound
  */
-export func start(c as config.MasterConfig, limits as state.Limits) {
+export func start(c as config.MasterConfig, limits as state.Limits) as Master {
     return startLogged($c, $limits, log.toStderr("text", "warn"));
 }
 
@@ -233,7 +233,10 @@ export func start(c as config.MasterConfig, limits as state.Limits) {
  * @return {Master} the started master
  * @throws {Error} a `net` error when a port cannot be bound
  */
-export func startLogged(c as config.MasterConfig, limits as state.Limits, lg as log.Logger) {
+export func startLogged(
+    c as config.MasterConfig,
+    limits as state.Limits,
+    lg as log.Logger) as Master {
     def listener as net.Listener init net.listen(":{$c.port}");
     def bound as string init net.address($listener);
     def port as int init convert.toInt($bound[strings.lastIndexOf($bound, ":") + 1..]);
@@ -262,7 +265,7 @@ export func startLogged(c as config.MasterConfig, limits as state.Limits, lg as 
  * Ask a running master to stop. It saves, closes its sockets, and `run` returns 0.
  * @param m {Master} the master
  */
-export func stop(m as Master) {
+export func stop(m as Master) as null {
     try {
         channel.send($m.inbox, Event.Stop);
     } catch (e) {
@@ -280,7 +283,7 @@ export func stop(m as Master) {
  * @param action {string} the action
  * @return {proto.Msg} `Ack`, or `Problem` for an unknown node or a refused transition
  */
-export func command(m as Master, nodeId as string, action as string) {
+export func command(m as Master, nodeId as string, action as string) as proto.Msg {
     def reply as channel of proto.Msg init channel.make(1);
     channel.send(
         $m.inbox,
@@ -305,7 +308,7 @@ export func run( # lint-disable: L201
     limits as state.Limits,
     kindsByName as map of string to kind.Kind,
     lg as log.Logger,
-    shown as Display) {
+    shown as Display) as int {
     # The loop is one dispatch over the events; split up, its flow would be harder to
     # follow, so the statement-count check (L201) is silenced on the signature.
     def b as store.Backend init store.flat($c.dataDir);
@@ -567,7 +570,7 @@ export def struct Display {
  * No screen: the master logs lines instead.
  * @return {Display} the display, off
  */
-export func headless() {
+export func headless() as Display {
     def input as screen.Input;
     return Display{
         on: false,
@@ -671,7 +674,7 @@ func perform(d as Display, a as tui.Action, inbox as channel of Event) {
 func collectReplies(d as Display) {
     def waiting as list of channel of proto.Msg;
     for (def r in $d.replies) {
-        if (channel.len($r) == 0) {
+        if (channel.size($r) == 0) {
             $waiting[] = $r;
         } else {
             def m as proto.Msg init channel.recv($r);
@@ -1063,7 +1066,7 @@ func byWhom(fromWorker as bool) {
  * @param st {state.JobStatus} the status
  * @return {string} "Queued", "Running", "Finished", "Failed" or "Cancelled"
  */
-export func statusName(st as state.JobStatus) {
+export func statusName(st as state.JobStatus) as string {
     match ($st) {
         when Queued { return "Queued"; }
         when Running { return "Running"; }

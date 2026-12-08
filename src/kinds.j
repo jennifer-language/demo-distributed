@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The job kinds this build runs: the one place to register a new kind. Master and
@@ -24,7 +24,7 @@ import "./kinds/wordcount.j" as wordcount;
  * Every kind of this build, in display order.
  * @return {list of kind.Kind} the kinds
  */
-export func all() {
+export func all() as list of kind.Kind {
     return [wordcount.define(), pi.define(), sleep.define(), exec.define()];
 }
 
@@ -33,6 +33,6 @@ export func all() {
  * @return {map of string to kind.Kind} the kinds by name
  * @throws {Error} kind "kind" when a kind is invalid or registered twice
  */
-export func registry() {
+export func registry() as map of string to kind.Kind {
     return kind.registry(all());
 }

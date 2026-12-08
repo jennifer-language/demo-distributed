@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -65,7 +65,7 @@ def const READ_SIZE as int init 1024;
  * @param secret {string} the shared secret proved in each offer, "" for none
  * @return {int} how many queries were answered
  */
-export func serve(sock as net.UDPSocket, tcpPort as int, secret as string) {
+export func serve(sock as net.UDPSocket, tcpPort as int, secret as string) as int {
     def answered as int init 0;
     def open as bool init true;
     while ($open) {
@@ -99,7 +99,7 @@ export func serve(sock as net.UDPSocket, tcpPort as int, secret as string) {
  * @return {list of string} the masters' TCP addresses (`host:port`), in the order
  *     they answered, without repeats
  */
-export func discover(port as int, timeoutMs as int, secret as string) {
+export func discover(port as int, timeoutMs as int, secret as string) as list of string {
     def sock as net.UDPSocket init net.listenUDP(":0");
     defer closeQuietly($sock);
     enableBroadcast($sock);
@@ -132,7 +132,7 @@ export func discover(port as int, timeoutMs as int, secret as string) {
  * @param nonce {string} the query's fresh nonce (`proto.nonce`)
  * @return {string} the query
  */
-export func queryText(nonce as string) {
+export func queryText(nonce as string) as string {
     def v as json.Value init json.map({"protocol": release.PROTOCOL});
     $v = json.set($v, "/distributed", "query");
     $v = json.set($v, "/nonce", $nonce);
@@ -145,7 +145,7 @@ export func queryText(nonce as string) {
  * @param proof {string} the proof answering the query (`proto.offerProof`), "" for none
  * @return {string} the offer
  */
-export func offerText(tcpPort as int, proof as string) {
+export func offerText(tcpPort as int, proof as string) as string {
     def v as json.Value init json.map({"protocol": release.PROTOCOL, "port": $tcpPort});
     $v = json.set($v, "/distributed", "offer");
     $v = json.set($v, "/proof", $proof);
@@ -158,7 +158,7 @@ export func offerText(tcpPort as int, proof as string) {
  * @param raw {bytes} the datagram
  * @return {string} the query's nonce, or ""
  */
-export func queryNonce(raw as bytes) {
+export func queryNonce(raw as bytes) as string {
     def v as json.Value init parse($raw);
     if (not isMessage($v, "query") or json.typeOf($v, "/nonce") != "string") {
         return "";
@@ -180,7 +180,11 @@ export func queryNonce(raw as bytes) {
  * @param secret {string} the shared secret, "" for none
  * @return {string} `host:port`, or ""
  */
-export func offeredAddress(raw as bytes, peer as string, nonce as string, secret as string) {
+export func offeredAddress(
+    raw as bytes,
+    peer as string,
+    nonce as string,
+    secret as string) as string {
     def v as json.Value init parse($raw);
     if (not isMessage($v, "offer") or json.typeOf($v, "/port") != "int" or
         json.typeOf($v, "/proof") != "string") {

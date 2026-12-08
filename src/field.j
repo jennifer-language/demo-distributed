@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * Checked reads from a JSON document received from outside: a protocol message, a
@@ -25,7 +25,7 @@ use json;
  * @return {string} the string
  * @throws {Error} kind `errKind` when the node is missing or not a string
  */
-export func getString(doc as json.Value, ptr as string, errKind as string) {
+export func getString(doc as json.Value, ptr as string, errKind as string) as string {
     need($doc, $ptr, "string", $errKind);
     return json.asString($doc, $ptr);
 }
@@ -39,7 +39,7 @@ export func getString(doc as json.Value, ptr as string, errKind as string) {
  * @throws {Error} kind `errKind` when the node is missing, not an integer, or past
  *     int64
  */
-export func getInt(doc as json.Value, ptr as string, errKind as string) {
+export func getInt(doc as json.Value, ptr as string, errKind as string) as int {
     need($doc, $ptr, "int", $errKind);
     def n as int init 0;
     def fits as bool init true;
@@ -65,7 +65,7 @@ export func getInt(doc as json.Value, ptr as string, errKind as string) {
  * @return {float} the number
  * @throws {Error} kind `errKind` when the node is missing or not a number
  */
-export func getFloat(doc as json.Value, ptr as string, errKind as string) {
+export func getFloat(doc as json.Value, ptr as string, errKind as string) as float {
     def t as string init json.typeOf($doc, $ptr);
     if ($t != "int") {
         need($doc, $ptr, "float", $errKind);
@@ -81,7 +81,7 @@ export func getFloat(doc as json.Value, ptr as string, errKind as string) {
  * @return {bool} the boolean
  * @throws {Error} kind `errKind` when the node is missing or not a boolean
  */
-export func getBool(doc as json.Value, ptr as string, errKind as string) {
+export func getBool(doc as json.Value, ptr as string, errKind as string) as bool {
     need($doc, $ptr, "bool", $errKind);
     return json.asBool($doc, $ptr);
 }
@@ -95,7 +95,7 @@ export func getBool(doc as json.Value, ptr as string, errKind as string) {
  * @throws {Error} kind `errKind` when the node is missing, not a list, or holds a
  *     non-string; "limit" passed on
  */
-export func getStrings(doc as json.Value, ptr as string, errKind as string) {
+export func getStrings(doc as json.Value, ptr as string, errKind as string) as list of string {
     need($doc, $ptr, "list", $errKind);
     def out as list of string;
     def problem as string init "";
@@ -121,7 +121,7 @@ export func getStrings(doc as json.Value, ptr as string, errKind as string) {
  * @return {json.Value} the node
  * @throws {Error} kind `errKind` when the node is missing
  */
-export func getValue(doc as json.Value, ptr as string, errKind as string) {
+export func getValue(doc as json.Value, ptr as string, errKind as string) as json.Value {
     if (not json.has($doc, $ptr)) {
         fail($errKind, $ptr + " is missing");
     }
@@ -137,7 +137,7 @@ export func getValue(doc as json.Value, ptr as string, errKind as string) {
  * @return {int} its element or member count
  * @throws {Error} kind `errKind` when the node is missing or of another type
  */
-export func getLength(doc as json.Value, ptr as string, want as string, errKind as string) {
+export func getLength(doc as json.Value, ptr as string, want as string, errKind as string) as int {
     need($doc, $ptr, $want, $errKind);
     return json.length($doc, $ptr);
 }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The command line: one program, three roles.
@@ -54,7 +54,7 @@ export def const EXIT_USAGE as int init 2;
  * The full command-line parser: the three roles as subcommands.
  * @return {args.Parser} the parser
  */
-export func parser() {
+export func parser() as args.Parser {
     def p as args.Parser init args.parser(
         release.NAME,
         "distributed computing demo: master, worker, submit");
@@ -173,10 +173,10 @@ func localParser() {
  * The master's configuration from a parse of `distributed master ...`.
  * @param r {args.Result} the parse result of the `master` subcommand
  * @param envToken {string} the value of `config.TOKEN_ENV`, "" if unset
- * @return {MasterConfig} the validated configuration
+ * @return {config.MasterConfig} the validated configuration
  * @throws {Error} kind "cli" for a value out of range
  */
-export func masterConfig(r as args.Result, envToken as string) {
+export func masterConfig(r as args.Result, envToken as string) as config.MasterConfig {
     def dataDir as string init args.asString($r, "data");
     if ($dataDir == "") {
         fail("--data must not be empty");
@@ -198,10 +198,10 @@ export func masterConfig(r as args.Result, envToken as string) {
  * A worker's configuration from a parse of `distributed worker ...`.
  * @param r {args.Result} the parse result of the `worker` subcommand
  * @param envToken {string} the value of `config.TOKEN_ENV`, "" if unset
- * @return {WorkerConfig} the validated configuration
+ * @return {config.WorkerConfig} the validated configuration
  * @throws {Error} kind "cli" for a bad address, slot count or queue list
  */
-export func workerConfig(r as args.Result, envToken as string) {
+export func workerConfig(r as args.Result, envToken as string) as config.WorkerConfig {
     return config.WorkerConfig{
         master: masterAddress(args.asString($r, "master")),
         slots: checkRange("--slots", args.asInt($r, "slots"), 0, config.MAX_SLOTS),
@@ -218,10 +218,10 @@ export func workerConfig(r as args.Result, envToken as string) {
  * A job submission from a parse of `distributed submit KIND ...`.
  * @param r {args.Result} the parse result of the `submit` subcommand
  * @param envToken {string} the value of `config.TOKEN_ENV`, "" if unset
- * @return {SubmitConfig} the validated submission
+ * @return {config.SubmitConfig} the validated submission
  * @throws {Error} kind "cli" for a bad kind, priority, option or address
  */
-export func submitConfig(r as args.Result, envToken as string) {
+export func submitConfig(r as args.Result, envToken as string) as config.SubmitConfig {
     def kindName as string init args.asString($r, "kind");
     if (not kind.isName($kindName)) {
         fail("kind \"" + $kindName + "\" is not a kind name: a lowercase letter, then " +
@@ -246,10 +246,10 @@ export func submitConfig(r as args.Result, envToken as string) {
 /**
  * A local run from a parse of `distributed local KIND ...`.
  * @param r {args.Result} the parse result of the `local` subcommand
- * @return {LocalConfig} the validated configuration
+ * @return {config.LocalConfig} the validated configuration
  * @throws {Error} kind "cli" for an unknown kind, a bad option or a negative count
  */
-export func localConfig(r as args.Result) {
+export func localConfig(r as args.Result) as config.LocalConfig {
     def kindName as string init args.asString($r, "kind");
     if (not maps.has(kinds.registry(), $kindName)) {
         fail("unknown kind \"" + $kindName + "\"; this build has: " +
@@ -270,7 +270,7 @@ export func localConfig(r as args.Result) {
  * @param c {LocalConfig} what to run
  * @return {int} the exit status: 0, or 1 when the job failed
  */
-export func runLocal(c as config.LocalConfig) {
+export func runLocal(c as config.LocalConfig) as int {
     def run as kind.LocalRun;
     try {
         $run = kind.runLocal(
@@ -305,7 +305,7 @@ export func runLocal(c as config.LocalConfig) {
  * masterAddress("10.0.0.5")   # "10.0.0.5:7400"
  * masterAddress("[::1]:9000") # "[::1]:9000"
  */
-export func masterAddress(addr as string) {
+export func masterAddress(addr as string) as string {
     if ($addr == "") {
         return "";
     }
@@ -355,7 +355,7 @@ export func masterAddress(addr as string) {
  * @param argv {list of string} the full argument vector, program name first
  * @return {int} the exit status
  */
-export func main(argv as list of string) {
+export func main(argv as list of string) as int {
     def r as args.Result;
     try {
         $r = args.parse(parser(), $argv);

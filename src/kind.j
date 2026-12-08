@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * Job kinds: the code a user writes to put a computation on the cluster.
@@ -179,7 +179,7 @@ export def struct Kind {
  * @param s {string} the candidate
  * @return {bool} true when valid
  */
-export func isName(s as string) {
+export func isName(s as string) as bool {
     if ($s == "" or len($s) > MAX_NAME) {
         return false;
     }
@@ -195,7 +195,7 @@ export func isName(s as string) {
  * @param k {Kind} the kind
  * @return {string} the reference
  */
-export func ref(k as Kind) {
+export func ref(k as Kind) as string {
     return $k.name + "@" + $k.version;
 }
 
@@ -205,7 +205,7 @@ export func ref(k as Kind) {
  * @return {string} the name
  * @throws {Error} kind "kind" when `r` is not a reference
  */
-export func refName(r as string) {
+export func refName(r as string) as string {
     def at as int init strings.indexOf($r, "@");
     if ($at < 1 or not isName($r[..$at]) or not semver.isValid($r[$at + 1..])) {
         fail("\"" + $r + "\" is not a name@version reference");
@@ -219,7 +219,7 @@ export func refName(r as string) {
  * @return {Kind} the same kind
  * @throws {Error} kind "kind" naming the first problem
  */
-export func validate(k as Kind) {
+export func validate(k as Kind) as Kind {
     if (not isName($k.name)) {
         fail("kind name \"" + $k.name +
             "\" must be a lowercase letter, then lowercase letters or digits");
@@ -252,7 +252,7 @@ export func validate(k as Kind) {
  * @return {map of string to Kind} the kinds by name
  * @throws {Error} kind "kind" for an invalid kind or a name given twice
  */
-export func registry(kinds as list of Kind) {
+export func registry(kinds as list of Kind) as map of string to Kind {
     def out as map of string to Kind;
     for (def k in $kinds) {
         validate($k);
@@ -274,7 +274,7 @@ export func registry(kinds as list of Kind) {
  * @throws {Error} kind "value" for a spec that is not an object or names an unknown
  *     option, and whatever the kind's `begin` throws
  */
-export func begin(k as Kind, spec as json.Value) {
+export func begin(k as Kind, spec as json.Value) as Begun {
     checkOptions($k, $spec);
     def b as Begun init $k.begin($spec);
     return $b;
@@ -286,7 +286,7 @@ export func begin(k as Kind, spec as json.Value) {
  * @param spec {json.Value} the job's options, an object or null
  * @throws {Error} kind "value" naming the first unknown option
  */
-export func checkOptions(k as Kind, spec as json.Value) {
+export func checkOptions(k as Kind, spec as json.Value) as null {
     def t as string init json.typeOf($spec);
     if ($t == "null") {
         return;
@@ -314,7 +314,7 @@ export func checkOptions(k as Kind, spec as json.Value) {
  * @param uploaded {list of string} the names of the uploaded files
  * @throws {Error} kind "value" naming the first problem
  */
-export func checkFiles(k as Kind, spec as json.Value, uploaded as list of string) {
+export func checkFiles(k as Kind, spec as json.Value, uploaded as list of string) as null {
     for (def name in $uploaded) {
         if (not lists.contains($k.files, $name)) {
             throw Error{
@@ -345,7 +345,7 @@ export func checkFiles(k as Kind, spec as json.Value, uploaded as list of string
  * @throws {Error} kind "kind" for a negative budget; "limit" for more than `MAX_BATCH`
  *     tasks or a payload whose encoding passes `MAX_MESSAGE`
  */
-export func plan(k as Kind, spec as json.Value, cursor as json.Value, units as int) {
+export func plan(k as Kind, spec as json.Value, cursor as json.Value, units as int) as Batch {
     if ($units < 0) {
         fail("kind " + $k.name + ": negative unit budget " + num($units));
     }
@@ -371,7 +371,7 @@ export func plan(k as Kind, spec as json.Value, cursor as json.Value, units as i
  * @throws {Error} kind "kind" for negative units; "limit" for a result whose encoding
  *     passes `MAX_MESSAGE`
  */
-export func work(k as Kind, payload as json.Value) {
+export func work(k as Kind, payload as json.Value) as Output {
     def o as Output init $k.work($payload);
     if ($o.units < 0) {
         fail("kind " + $k.name + ": work reported negative units");
@@ -388,7 +388,7 @@ export func work(k as Kind, payload as json.Value) {
  * @param result {json.Value} the task's result
  * @return {Merged} the new accumulator and any output text
  */
-export func merge(k as Kind, acc as json.Value, index as int, result as json.Value) {
+export func merge(k as Kind, acc as json.Value, index as int, result as json.Value) as Merged {
     def m as Merged init $k.merge($acc, $index, $result);
     return $m;
 }
@@ -399,7 +399,7 @@ export func merge(k as Kind, acc as json.Value, index as int, result as json.Val
  * @param acc {json.Value} the final accumulator
  * @return {json.Value} the result
  */
-export func finish(k as Kind, acc as json.Value) {
+export func finish(k as Kind, acc as json.Value) as json.Value {
     def r as json.Value init $k.finish($acc);
     return $r;
 }
@@ -410,7 +410,7 @@ export func finish(k as Kind, acc as json.Value) {
  * @param acc {json.Value} the accumulator so far
  * @return {string} the note
  */
-export func progress(k as Kind, acc as json.Value) {
+export func progress(k as Kind, acc as json.Value) as string {
     def s as string init $k.progress($acc);
     return $s;
 }
@@ -427,7 +427,7 @@ export func progress(k as Kind, acc as json.Value) {
  * @example
  * def run as kind.LocalRun init kind.runLocal(pi.define(), json.map({"digits": 96}), 0, 0);
  */
-export func runLocal(k as Kind, spec as json.Value, units as int, maxTasks as int) {
+export func runLocal(k as Kind, spec as json.Value, units as int, maxTasks as int) as LocalRun {
     def b as Begun init begin($k, $spec);
     def acc as json.Value init $b.acc;
     def cursor as json.Value init $b.cursor;
@@ -469,7 +469,7 @@ export func runLocal(k as Kind, spec as json.Value, units as int, maxTasks as in
  * @return {string} the value
  * @throws {Error} kind "value" when the spec is not an object or the option not a string
  */
-export func optionString(spec as json.Value, name as string, deflt as string) {
+export func optionString(spec as json.Value, name as string, deflt as string) as string {
     if (not hasOption($spec, $name)) {
         return $deflt;
     }
@@ -489,7 +489,7 @@ export func optionString(spec as json.Value, name as string, deflt as string) {
  * @return {int} the value
  * @throws {Error} kind "value" when the spec is not an object or the option not an integer
  */
-export func optionInt(spec as json.Value, name as string, deflt as int) {
+export func optionInt(spec as json.Value, name as string, deflt as int) as int {
     if (not hasOption($spec, $name)) {
         return $deflt;
     }
@@ -516,7 +516,7 @@ export func optionInt(spec as json.Value, name as string, deflt as int) {
  * @param key {string} the key
  * @return {string} the token
  */
-export func pointerToken(key as string) {
+export func pointerToken(key as string) as string {
     return strings.replace(strings.replace($key, "~", "~0"), "/", "~1");
 }
 
@@ -546,7 +546,7 @@ func checkSize(k as Kind, what as string, v as json.Value) {
  * @return {bool} true when given
  * @throws {Error} kind "value" when the spec is neither an object nor null
  */
-export func hasOption(spec as json.Value, name as string) {
+export func hasOption(spec as json.Value, name as string) as bool {
     def t as string init json.typeOf($spec);
     if ($t == "null") {
         return false;

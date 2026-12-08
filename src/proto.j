@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The wire protocol between the master and its peers (workers, their slots, and
@@ -191,7 +191,7 @@ export def enum Msg {
  * @return {bytes} the frame
  * @throws {Error} kind "limit" when the body is larger than `maxBytes`
  */
-export func frame(m as Msg, maxBytes as int) {
+export func frame(m as Msg, maxBytes as int) as bytes {
     def body as bytes init encoding.encode("utf-8", json.encode($m));
     def n as int init len($body);
     if ($n > $maxBytes) {
@@ -215,7 +215,7 @@ export func frame(m as Msg, maxBytes as int) {
  * @return {int} the body length, 1..`maxBytes`
  * @throws {Error} kind "proto" for a malformed header or an empty body; "limit" over the cap
  */
-export func bodyLength(header as bytes, maxBytes as int) {
+export func bodyLength(header as bytes, maxBytes as int) as int {
     if (len($header) != HEADER_BYTES) {
         fail("frame header of " + num(len($header)) + " bytes, expected " + num(HEADER_BYTES));
     }
@@ -238,7 +238,7 @@ export func bodyLength(header as bytes, maxBytes as int) {
  * @return {Msg} the message
  * @throws {Error} kind "proto" for anything but a well-formed message; "limit" passed on
  */
-export func decode(body as bytes) {
+export func decode(body as bytes) as Msg {
     def text as string;
     def doc as json.Value;
     try {
@@ -260,7 +260,7 @@ export func decode(body as bytes) {
  * @throws {Error} kind "proto" for an unknown variant, a missing or mistyped field, a
  *     malformed nonce, or a wait out of range
  */
-export func fromJson(doc as json.Value) {
+export func fromJson(doc as json.Value) as Msg {
     if (json.typeOf($doc) == "string") {
         def bare as string init json.asString($doc);
         if ($bare == "Heartbeat") {
@@ -392,7 +392,7 @@ export func fromJson(doc as json.Value) {
  * @param m {Msg} the message
  * @return {string} the name, e.g. "Lease"
  */
-export func name(m as Msg) {
+export func name(m as Msg) as string {
     def text as string init json.encode($m);
     if (strings.startsWith($text, "\"")) {
         return $text[1..len($text) - 1];
@@ -405,7 +405,7 @@ export func name(m as Msg) {
  * @param action {string} the candidate
  * @return {bool} true for one of `ACTIONS`
  */
-export func isAction(action as string) {
+export func isAction(action as string) as bool {
     for (def a in ACTIONS) {
         if ($a == $action) {
             return true;
@@ -420,7 +420,7 @@ export func isAction(action as string) {
  * A fresh nonce: `NONCE_BYTES` random bytes, lowercase hex.
  * @return {string} the nonce
  */
-export func nonce() {
+export func nonce() as string {
     return encoding.toText("hex", crypto.randBytes(NONCE_BYTES));
 }
 
@@ -429,7 +429,7 @@ export func nonce() {
  * @param text {string} the candidate
  * @return {bool} true when well-formed
  */
-export func isNonce(text as string) {
+export func isNonce(text as string) as bool {
     if (len($text) != 2 * NONCE_BYTES) {
         return false;
     }
@@ -450,7 +450,11 @@ export func isNonce(text as string) {
  * @param peerNonce {string} the peer's nonce from its opening
  * @return {string} hex HMAC-SHA256 of `role|masterNonce|peerNonce`, or ""
  */
-export func proof(secret as string, role as string, masterNonce as string, peerNonce as string) {
+export func proof(
+    secret as string,
+    role as string,
+    masterNonce as string,
+    peerNonce as string) as string {
     return mac($secret, $role + "|" + $masterNonce + "|" + $peerNonce);
 }
 
@@ -468,7 +472,7 @@ export func masterProof(
     secret as string,
     role as string,
     masterNonce as string,
-    peerNonce as string) {
+    peerNonce as string) as string {
     return mac($secret, "master|" + $role + "|" + $masterNonce + "|" + $peerNonce);
 }
 
@@ -487,7 +491,7 @@ export func checkProof(
     role as string,
     masterNonce as string,
     peerNonce as string,
-    given as string) {
+    given as string) as bool {
     if ($secret == "") {
         return true;
     }
@@ -509,7 +513,7 @@ export func checkMasterProof(
     role as string,
     masterNonce as string,
     peerNonce as string,
-    given as string) {
+    given as string) as bool {
     if ($secret == "") {
         return true;
     }
@@ -524,7 +528,7 @@ export func checkMasterProof(
  * @param port {int} the TCP port the offer names
  * @return {string} hex HMAC-SHA256 of `offer|queryNonce|port`, or ""
  */
-export func offerProof(secret as string, queryNonce as string, port as int) {
+export func offerProof(secret as string, queryNonce as string, port as int) as string {
     return mac($secret, "offer|" + $queryNonce + "|{$port}");
 }
 
@@ -537,7 +541,11 @@ export func offerProof(secret as string, queryNonce as string, port as int) {
  * @param given {string} the offer's proof
  * @return {bool} true when accepted
  */
-export func checkOfferProof(secret as string, queryNonce as string, port as int, given as string) {
+export func checkOfferProof(
+    secret as string,
+    queryNonce as string,
+    port as int,
+    given as string) as bool {
     if ($secret == "") {
         return true;
     }
@@ -550,7 +558,7 @@ export func checkOfferProof(secret as string, queryNonce as string, port as int,
  * @return {string} `ROLE_HELLO`, `ROLE_ATTACH` or `ROLE_CLIENT`
  * @throws {Error} kind "proto" for any other message
  */
-export func roleOf(opening as Msg) {
+export func roleOf(opening as Msg) as string {
     match ($opening) {
         when Hello(h) { return ROLE_HELLO; }
         when Attach(a) { return ROLE_ATTACH; }
@@ -568,7 +576,11 @@ export func roleOf(opening as Msg) {
  * @return {Msg} the opening to send
  * @throws {Error} kind "proto" for a message that is no opening
  */
-export func sign(opening as Msg, secret as string, masterNonce as string, peerNonce as string) {
+export func sign(
+    opening as Msg,
+    secret as string,
+    masterNonce as string,
+    peerNonce as string) as Msg {
     def p as string init proof($secret, roleOf($opening), $masterNonce, $peerNonce);
     match ($opening) {
         when Hello(h) {

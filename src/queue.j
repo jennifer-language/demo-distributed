@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * A priority queue of task ids: a binary heap, pure, no I/O.
@@ -60,7 +60,7 @@ export def struct Queue {
  * An empty queue.
  * @return {Queue} the queue
  */
-export func empty() {
+export func empty() as Queue {
     def none as list of Entry;
     return Queue{heap: $none, size: 0};
 }
@@ -81,7 +81,7 @@ export func entry(
     jobSeq as int,
     index as int,
     enqueuedMs as int,
-    agingMs as int) {
+    agingMs as int) as Entry {
     def key as int init $priority;
     if ($agingMs > 0) {
         $key = $priority * $agingMs - $enqueuedMs;
@@ -95,7 +95,7 @@ export func entry(
  * @param b {Entry} another
  * @return {bool} true when `a` comes first
  */
-export func before(a as Entry, b as Entry) {
+export func before(a as Entry, b as Entry) as bool {
     if ($a.key != $b.key) {
         return $a.key > $b.key;
     }
@@ -110,7 +110,7 @@ export func before(a as Entry, b as Entry) {
  * @param q {Queue} the queue
  * @return {int} the size
  */
-export func size(q as Queue) {
+export func size(q as Queue) as int {
     return $q.size;
 }
 
@@ -120,7 +120,7 @@ export func size(q as Queue) {
  * @return {Entry} the best entry
  * @throws {Error} kind "queue" when the queue is empty
  */
-export func peek(q as Queue) {
+export func peek(q as Queue) as Entry {
     if ($q.size == 0) {
         throw Error{kind: "queue", message: "queue: peek on an empty queue"};
     }
@@ -133,7 +133,7 @@ export func peek(q as Queue) {
  * @param e {Entry} the entry
  * @return {Queue} the updated queue
  */
-export func push(q as Queue, e as Entry) { # lint-disable: L205
+export func push(q as Queue, e as Entry) as Queue { # lint-disable: L205
     if ($q.size < len($q.heap)) {
         $q.heap[$q.size] = $e;
     } else {
@@ -160,7 +160,7 @@ export func push(q as Queue, e as Entry) { # lint-disable: L205
  * @return {Queue} the updated queue
  * @throws {Error} kind "queue" when the queue is empty
  */
-export func pop(q as Queue) {
+export func pop(q as Queue) as Queue {
     if ($q.size == 0) {
         throw Error{kind: "queue", message: "queue: pop on an empty queue"};
     }
@@ -177,7 +177,7 @@ export func pop(q as Queue) {
  * @param taskIds {map of string to bool} the tasks to remove
  * @return {Queue} the updated queue
  */
-export func removeTasks(q as Queue, taskIds as map of string to bool) {
+export func removeTasks(q as Queue, taskIds as map of string to bool) as Queue {
     def kept as list of Entry;
     for (def e in $q.heap[..$q.size]) {
         if (not maps.has($taskIds, $e.taskId)) {
@@ -194,7 +194,7 @@ export func removeTasks(q as Queue, taskIds as map of string to bool) {
  * @param jobSeq {int} the job's submission number
  * @return {Queue} the updated queue
  */
-export func removeJob(q as Queue, jobSeq as int) {
+export func removeJob(q as Queue, jobSeq as int) as Queue {
     def kept as list of Entry;
     for (def e in $q.heap[..$q.size]) {
         if ($e.jobSeq != $jobSeq) {
@@ -211,7 +211,7 @@ export func removeJob(q as Queue, jobSeq as int) {
  * @param q {Queue} the queue
  * @return {list of Entry} best first
  */
-export func ordered(q as Queue) {
+export func ordered(q as Queue) as list of Entry {
     def out as list of Entry;
     def rest as Queue init $q;
     while ($rest.size > 0) {
