@@ -212,10 +212,8 @@ export func draw(
         $spans[] = screen.Span{
             x: 0,
             y: $y,
-            text: pointer($sel) + jobRow(
-                $j,
-                priorityText($s, $j, $info.nowMs),
-                noteFor($notes, $j)),
+            text: pointer($sel) +
+                jobRow($j, priorityText($s, $j, $info.nowMs), noteFor($notes, $j)),
             color: jobColor($j.status)
         };
         $y = $y + 1;
