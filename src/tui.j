@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
-# pragma-jennifer-version: >=0.29.0
+# pragma-jennifer-version: >=0.31.0
 
 /**
  * The master's terminal UI, pure: drawing the state into a `screen.Buffer`, and
@@ -245,7 +245,7 @@ export func draw(
     }
     $spans[] = screen.Span{x: 0, y: $rows - 2, text: $note, color: "yellow"};
     $spans[] = screen.Span{x: 0, y: $rows - 1, text: HELP, color: "gray"};
-    return screen.textMany(screen.newScreen($rows, $cols), $spans);
+    return screen.textMany(screen.buffer($cols, $rows), $spans);
 }
 
 /**

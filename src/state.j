@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
-# pragma-jennifer-version: >=0.29.0
+# pragma-jennifer-version: >=0.31.0
 # Every mutation here is a builder taking the state and returning it, threaded by
 # the one caller that owns the state (`$s = state.grant($s, ...);` inside a
 # function, which updates in place); lint's accumulator check does not apply.

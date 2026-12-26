@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
-# pragma-jennifer-version: >=0.29.0
+# pragma-jennifer-version: >=0.31.0
 # pragma-jennifer-capability: net
 
 /**
@@ -75,7 +75,7 @@ export func connect(address as string, secret as string) as net.Conn {
 
 # connect, giving the TCP connect at most connectMs.
 func connectWithin(address as string, secret as string, connectMs as int) {
-    def conn as net.Conn init net.connectWith($address, net.ConnectOptions{timeoutMs: $connectMs});
+    def conn as net.Conn init net.connect($address, net.ConnectOptions{timeoutMs: $connectMs});
     errdefer wire.closeQuietly($conn);
     def answer as proto.Msg init proto.Msg.Heartbeat;
     def impostor as bool init false;

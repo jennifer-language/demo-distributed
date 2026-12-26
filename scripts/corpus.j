@@ -1,7 +1,7 @@
 #!/usr/bin/env -S jennifer run
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
-# pragma-jennifer-version: >=0.29.0
+# pragma-jennifer-version: >=0.31.0
 #
 # Build data/web.txt.gz, the demo corpus, from eBible.org's read-aloud edition of the
 # World English Bible (see data/README.md for the source and its licence):
@@ -54,7 +54,7 @@ func build(zipPath as string, outPath as string) {
     def text as string init strings.join($parts, "\n");
     fs.writeBytes(
         $outPath,
-        compress.packWith(
+        compress.pack(
             "gzip",
             encoding.encode("utf-8", $text),
             compress.PackOptions{level: "best"}));

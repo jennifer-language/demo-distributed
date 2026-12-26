@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
-# pragma-jennifer-version: >=0.29.0
+# pragma-jennifer-version: >=0.31.0
 # pragma-jennifer-capability: exec
 
 /**
@@ -396,7 +396,7 @@ func spawnOptions(dir as string) {
 # that fails, stops the process group; so does the end of every run, for children
 # left behind.
 func runFor(script as string, dir as string, argv as list of string, timeoutMs as int) {
-    def p as os.Process init os.spawnWith($argv, spawnOptions($dir));
+    def p as os.Process init os.spawn($argv, spawnOptions($dir));
     def r as os.BytesResult;
     def late as bool init false;
     try {
