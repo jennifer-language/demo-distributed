@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-only
-# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
+# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
 # pragma-jennifer-version: >=0.29.0
 
 /**
@@ -33,7 +33,7 @@
  * The file must not change while the job runs: each plan call compares its size and
  * modification time with those `begin` recorded.
  * @module wordcount
- * @author mplx <jennifer@mplx.dev>
+ * @author mplx <mplx@jennifer-lang.dev>
  * @license LGPL-3.0-only
  */
 

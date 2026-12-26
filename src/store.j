@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-only
-# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
+# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
 # pragma-jennifer-version: >=0.29.0
 
 /**
@@ -45,7 +45,7 @@
  * A backend is a value (the flat one carries the state file's version for
  * flatdb's conflict check): thread it, `$b = store.save($b, ...)`.
  * @module store
- * @author mplx <jennifer@mplx.dev>
+ * @author mplx <mplx@jennifer-lang.dev>
  * @license LGPL-3.0-only
  */
 

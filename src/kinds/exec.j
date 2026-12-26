@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-only
-# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
+# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
 # pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: exec
 
@@ -42,7 +42,7 @@
  * At most `kind.MAX_PENDING` results (`kind.MAX_PENDING_BYTES` of output) wait for an
  * earlier task; one more fails the job with `"limit"`.
  * @module exec
- * @author mplx <jennifer@mplx.dev>
+ * @author mplx <mplx@jennifer-lang.dev>
  * @license LGPL-3.0-only
  */
 

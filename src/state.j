@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-only
-# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
+# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
 # pragma-jennifer-version: >=0.29.0
 # Every mutation here is a builder taking the state and returning it, threaded by
 # the one caller that owns the state (`$s = state.grant($s, ...);` inside a
@@ -66,7 +66,7 @@
  * that throws while planning, merging or finishing fails its job instead of the
  * master; `"cancelled"` is passed on.
  * @module state
- * @author mplx <jennifer@mplx.dev>
+ * @author mplx <mplx@jennifer-lang.dev>
  * @license LGPL-3.0-only
  */
 

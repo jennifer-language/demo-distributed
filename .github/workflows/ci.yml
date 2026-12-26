@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-only
-# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
+# SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
 #
 # The full gate (scripts/check.sh) on every push and pull request, against the pinned
 # Jennifer release (JENNIFER_PIN, also the floor in deck.toml). A weekly run catches a
